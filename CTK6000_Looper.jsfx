@@ -1,0 +1,3054 @@
+desc:Casio CTK-6000 12-Track Live Looper
+
+options:maxmem=128000000
+options:gmem=CTK6000_Looper
+
+in_pin:In 1 (Bus L / Tr 1 L)
+in_pin:In 2 (Bus R / Tr 1 R)
+in_pin:In 3 (Tr 2 L)
+in_pin:In 4 (Tr 2 R)
+in_pin:In 5 (Tr 3 L)
+in_pin:In 6 (Tr 3 R)
+in_pin:In 7 (Tr 4 L)
+in_pin:In 8 (Tr 4 R)
+in_pin:In 9 (Tr 5 L)
+in_pin:In 10 (Tr 5 R)
+in_pin:In 11 (Tr 6 L)
+in_pin:In 12 (Tr 6 R)
+in_pin:In 13 (Tr 7 L)
+in_pin:In 14 (Tr 7 R)
+in_pin:In 15 (Tr 8 L)
+in_pin:In 16 (Tr 8 R)
+in_pin:In 17 (Tr 9 L)
+in_pin:In 18 (Tr 9 R)
+in_pin:In 19 (Tr 10 L)
+in_pin:In 20 (Tr 10 R)
+in_pin:In 21 (Tr 11 L)
+in_pin:In 22 (Tr 11 R)
+in_pin:In 23 (Tr 12 L)
+in_pin:In 24 (Tr 12 R)
+
+out_pin:Master Out L
+out_pin:Master Out R
+
+slider1:p_pedal_mode=0<0,1,1{LOOPER,SUSTAIN PASS-THROUGH}>-Pedal Mode
+slider2:p_rec_quantize=1<0,4,1{Immediate,Bar,1/2 Bar,Beat,1/2 Beat}>-Quantize Grid
+slider3:p_overdub_fb=1.0<0.0,1.0,0.01>-Overdub Feedback
+slider4:p_latency_ms=0.0<0.0,100.0,0.5>-Input Latency Offset (ms)
+slider5:p_master_vol=1.0<0.0,2.0,0.01>-Master Volume
+slider6:p_dry_thru=0<0,1,1{Off,Bus 1/2}>-Input Monitor Thru
+slider7:p_clock_mode=0<0,1,1{Sync DAW,Internal}>-Clock Mode
+slider8:p_int_bpm=120.0<20.0,300.0,0.5>-Internal BPM
+slider9:p_int_ts_num=4<1,16,1>-Measure Numerator
+slider10:p_int_ts_den=1<0,3,1{2,4,8,16}>-Measure Denominator
+slider11:p_metronome_on=0<0,1,1{OFF,ON}>-Metronome
+slider12:p_metronome_vol=0.7<0.0,1.0,0.01>-Metronome Volume
+slider13:p_replace_mode=0<0,1,1{OVERDUB,REPLACE}>-Layer Mode
+slider14:p_auto_arm=0<0,1,1{OFF,ON}>-Auto-Arm Source Tracks
+
+@init
+ext_noinit = 1.0;
+
+// --- Constants ---
+NUM_TRACKS = 12;
+NUM_PARTS = 6;
+NUM_SLOTS = NUM_PARTS * NUM_TRACKS;
+TR_STRIDE = 32;
+MAX_BARS = 32;
+RHYTHM_WINDOW_SEC = 0.06;   // Casio Rhythm burst correlation window (Ch 1 PC deferral)
+PART_XFADE_SAMPLES = 256;   // De-click ramp applied to loop output on Part switch
+SER_MAGIC = 60006000;       // @serialize header marker (legacy saves start with selected_track 0..11)
+SER_VERSION = 2;
+PEAK_BINS = 512;
+PREROLL_LEN = 64;
+XFADE_SAMPLES = 64;
+MAX_MIDI_QUEUE = 128;
+MAX_MIDI_NOTES = 512;
+
+// Track states
+STATE_EMPTY = 0;
+STATE_REC_ARMED = 1;
+STATE_REC = 2;
+STATE_PLAY = 3;
+STATE_OVERDUB = 4;
+STATE_OVERDUB_ARMED = 5;
+STATE_REPLACE_ARMED = 6;
+STATE_REPLACE = 7;
+
+// Armed stop actions (for quantized stop on grid boundary)
+ARM_NONE = 0;
+ARM_STOP_REC = 1;
+ARM_STOP_OVERDUB = 2;
+ARM_STOP_REPLACE = 3;
+
+// Deferred UI -> @sample command IDs
+CMD_UNDO = 1;
+CMD_CLEAR_ALL = 2;
+CMD_CLEAR_PART = 3;
+CMD_SWITCH_PART_BASE = 10;
+CMD_CLEAR_TRACK_BASE = 100;
+
+// Track field offsets.
+// Fields  < SLOT_FIELD_BASE are shared Track strip settings (MEM_TRACK_CONFIG + t * TR_STRIDE).
+// Fields >= SLOT_FIELD_BASE are per (Part, Track) recording state (MEM_SLOT_CONFIG + (part * NUM_TRACKS + t) * TR_STRIDE).
+// tr_get/tr_set resolve slot fields against active_part automatically.
+TR_VOL = 0;
+TR_BUTTON = 1;
+TR_INPUT_MODE = 2;    // 0 = Bus 1/2, 1 = Dedicated pair
+TR_ON = 3;            // 0 = OFF (muted), 1 = ON (active)
+TR_MUTE_ENV = 4;
+TR_PEAK_METER = 5;
+TR_PREROLL_POS = 6;
+TR_IS_MIDI = 7;       // 0 = Audio, 1 = MIDI Ch 10
+TR_MIDI_QUANT = 8;    // 0 = 1/16, 1 = 1/8, 2 = 1/8T, 3 = Free
+TR_COLOR = 9;         // 0..7 custom palette index
+
+SLOT_FIELD_BASE = 16;
+TR_STATE = 16;
+TR_BARS = 17;         // 0 = Follow Part, 1..32 = custom Bar Count
+TR_LEN_SAMPLES = 18;
+TR_HAS_AUDIO = 19;
+TR_REC_COUNT = 20;
+TR_REC_START = 21;
+TR_REC_VALID_LEN = 22;
+TR_TAIL_REM = 23;
+TR_OVERDUB_ENV = 24;
+TR_MIDI_COUNT = 25;   // number of notes in MEM_MIDI_LOOPS
+TR_ARM_ACTION = 26;   // ARM_NONE..ARM_STOP_REPLACE
+TR_POOL_OFF = 27;     // shared audio pool offset (frames)
+TR_POOL_CAP = 28;     // shared audio pool allocation (frames, 0 = none)
+
+// Part metadata offsets (MEM_PART_META + part * PM_STRIDE)
+PM_STRIDE = 8;
+PM_BARS = 0;          // master Bar Count 1..32
+PM_BPM = 1;
+PM_TS_NUM = 2;
+PM_TS_DEN = 3;        // index into {2,4,8,16} (same encoding as p_int_ts_den)
+PM_EDITED = 4;        // 1 once tempo/measure was edited or recorded into (disables inheritance)
+
+// MIDI queue event types
+EVT_CASIO_BTN = 1;
+EVT_PEDAL_DOWN = 2;
+EVT_PEDAL_UP = 3;
+EVT_MIDI_NOTE_ON = 4;
+EVT_MIDI_NOTE_OFF = 5;
+EVT_RHYTHM = 6;
+
+// --- Explicit Linear Memory Map ---
+MEM_TRACK_CONFIG = 0;                       // 12 * 32 = 384 slots (0..383)
+MEM_CASIO_SIGS = 512;                       // 12 * 3 = 36 slots (custom learned overrides, -1 = unused)
+MEM_BTN_LAST_SIG = 560;                     // 12 slots: last packed (MSB,LSB,PC) seen per button A..L
+MEM_CHAN_CC0 = 576;                         // 16 slots: last CC0 per MIDI channel 0..15
+MEM_CHAN_CC32 = 592;                        // 16 slots: last CC32 per MIDI channel 0..15
+MEM_MIDI_QUEUE = 640;                       // 128 * 4 = 512 slots (640..1151)
+MEM_RHYTHM_SIGS = 1152;                     // 6 * 3 = 18 slots: learned Rhythm A..F (MSB,LSB,PC) overrides (-1 = unused)
+MEM_PART_META = 1184;                       // 6 * 8 = 48 slots (1184..1231)
+MEM_PRE_ROLL = 1280;                        // 12 * 64 * 2 = 1536 slots (1280..2815)
+MEM_MIDI_ACTIVE_NOTES = 2816;               // 12 * 128 = 1536 slots (2816..4351)
+MEM_MIDI_PENDING_NOTE = 4352;               // 12 * 128 = 1536 slots (4352..5887)
+MEM_SLOT_CONFIG = 6144;                     // 72 * 32 = 2304 slots (6144..8447)
+MEM_WAVEFORM_PEAKS = 8448;                  // 72 * 512 * 2 = 73728 slots (8448..82175)
+MEM_UNDO_PEAKS = 82176;                     // 512 * 2 = 1024 slots (82176..83199)
+MEM_MIDI_LOOPS = 83200;                     // 72 * 512 * 4 = 147456 slots (83200..230655)
+MEM_UNDO_MIDI = 230656;                     // 512 * 4 = 2048 slots (230656..232703)
+MEM_MIDI_RXBUF = 232704;                    // 4096 slots: midirecv_buf scratch (SysEx filter, serialize skip)
+MEM_AUDIO_BUFFERS = 262144;                 // undo stereo buffer followed by the shared stereo audio pool
+MIDI_RXBUF_LEN = 4096;
+
+// Layout is independent of srate so pool offsets stay valid across samplerate changes.
+mem_top = __memtop();
+max_track_frames = min(5760000, floor((mem_top - MEM_AUDIO_BUFFERS - 1024) / 16)); // 120 s @ 48 kHz per loop
+MEM_UNDO_BUFFER = MEM_AUDIO_BUFFERS;
+MEM_POOL_BASE = MEM_UNDO_BUFFER + max_track_frames * 2;
+pool_frames = max(0, floor((mem_top - MEM_POOL_BASE - 1024) / 2));
+
+// --- Track / Slot Accessors ---
+function slp_ptr(p, t) (
+  MEM_SLOT_CONFIG + (p * NUM_TRACKS + t) * TR_STRIDE;
+);
+
+function slp_get(p, t, field) (
+  MEM_SLOT_CONFIG[(p * NUM_TRACKS + t) * TR_STRIDE + field];
+);
+
+function slp_set(p, t, field, val) (
+  MEM_SLOT_CONFIG[(p * NUM_TRACKS + t) * TR_STRIDE + field] = val;
+);
+
+function tr_get(t, field) (
+  field >= SLOT_FIELD_BASE ?
+    MEM_SLOT_CONFIG[(active_part * NUM_TRACKS + t) * TR_STRIDE + field] :
+    MEM_TRACK_CONFIG[t * TR_STRIDE + field];
+);
+
+function tr_set(t, field, val) (
+  field >= SLOT_FIELD_BASE ? (
+    MEM_SLOT_CONFIG[(active_part * NUM_TRACKS + t) * TR_STRIDE + field] = val;
+  ) : (
+    MEM_TRACK_CONFIG[t * TR_STRIDE + field] = val;
+  );
+);
+
+function pm_get(p, field) (
+  MEM_PART_META[p * PM_STRIDE + field];
+);
+
+function pm_set(p, field, val) (
+  MEM_PART_META[p * PM_STRIDE + field] = val;
+);
+
+function slp_buf_ptr(p, t) (
+  MEM_POOL_BASE + slp_get(p, t, TR_POOL_OFF) * 2;
+);
+
+function slp_peaks_ptr(p, t) (
+  MEM_WAVEFORM_PEAKS + (p * NUM_TRACKS + t) * PEAK_BINS * 2;
+);
+
+function slp_midi_ptr(p, t) (
+  MEM_MIDI_LOOPS + (p * NUM_TRACKS + t) * MAX_MIDI_NOTES * 4;
+);
+
+function tr_buf_ptr(t) (
+  slp_buf_ptr(active_part, t);
+);
+
+function tr_peaks_ptr(t) (
+  slp_peaks_ptr(active_part, t);
+);
+
+function tr_preroll_ptr(t) (
+  MEM_PRE_ROLL + t * PREROLL_LEN * 2;
+);
+
+function tr_midi_ptr(t) (
+  slp_midi_ptr(active_part, t);
+);
+
+// Double-precision safe modulo (EEL2 '%' truncates to 32-bit integers)
+function pos_mod(x, len) (
+  x - floor(x / len) * len;
+);
+
+// --- Shared Audio Pool (ADR-0001) ---
+// Slices are packed contiguously from MEM_POOL_BASE; freeing compacts everything above.
+function pool_free(p, t) local(off, cap, end_f, i, o) (
+  cap = slp_get(p, t, TR_POOL_CAP);
+  cap > 0 ? (
+    off = slp_get(p, t, TR_POOL_OFF);
+    end_f = off + cap;
+    end_f < pool_used ? (
+      memcpy(MEM_POOL_BASE + off * 2, MEM_POOL_BASE + end_f * 2, (pool_used - end_f) * 2);
+    );
+    i = 0;
+    loop(NUM_SLOTS,
+      o = MEM_SLOT_CONFIG + i * TR_STRIDE;
+      o[TR_POOL_CAP] > 0 && o[TR_POOL_OFF] > off ? o[TR_POOL_OFF] -= cap;
+      i += 1;
+    );
+    pool_used = max(0, pool_used - cap);
+    pool_full_count = 0;
+  );
+  slp_set(p, t, TR_POOL_CAP, 0);
+  slp_set(p, t, TR_POOL_OFF, 0);
+);
+
+function pool_alloc(p, t, frames) local(ok, cur_cap) (
+  ok = 0;
+  cur_cap = slp_get(p, t, TR_POOL_CAP);
+  // Check capacity BEFORE freeing the current slice so a failed realloc keeps existing audio intact
+  frames > 0 && (pool_used - cur_cap + frames) <= pool_frames ? (
+    pool_free(p, t);
+    slp_set(p, t, TR_POOL_OFF, pool_used);
+    slp_set(p, t, TR_POOL_CAP, frames);
+    pool_used += frames;
+    ok = 1;
+  ) : (
+    pool_full_count += 1; // surfaced by @gfx as a MEMORY FULL warning
+  );
+  ok;
+);
+
+function pool_reset() local(i) (
+  i = 0;
+  loop(NUM_SLOTS,
+    MEM_SLOT_CONFIG[i * TR_STRIDE + TR_POOL_CAP] = 0;
+    MEM_SLOT_CONFIG[i * TR_STRIDE + TR_POOL_OFF] = 0;
+    i += 1;
+  );
+  pool_used = 0;
+  pool_full_count = 0;
+);
+
+function ser_skip(n) local(rem, chunk) (
+  rem = n;
+  while (rem > 0) (
+    chunk = min(rem, MIDI_RXBUF_LEN);
+    file_mem(0, MEM_MIDI_RXBUF, chunk);
+    rem -= chunk;
+  );
+);
+
+function rebuild_slot_peaks(p, t) local(buf, p_pk, len, i, bin, l, r) (
+  len = slp_get(p, t, TR_LEN_SAMPLES);
+  buf = slp_buf_ptr(p, t);
+  p_pk = slp_peaks_ptr(p, t);
+  memset(p_pk, 0, PEAK_BINS * 2);
+  (len > 0 && slp_get(p, t, TR_POOL_CAP) >= len) ? (
+    i = 0;
+    loop(len,
+      bin = max(0, min(PEAK_BINS - 1, floor((i * PEAK_BINS) / len)));
+      l = abs(buf[i * 2]);
+      r = abs(buf[i * 2 + 1]);
+      p_pk[bin * 2]     = max(p_pk[bin * 2], l);
+      p_pk[bin * 2 + 1] = max(p_pk[bin * 2 + 1], r);
+      i += 1;
+    );
+  );
+);
+
+function btn_to_str(btn_id, str_out) (
+  btn_id == 0  ? strcpy(str_out, "A") :
+  btn_id == 1  ? strcpy(str_out, "B") :
+  btn_id == 2  ? strcpy(str_out, "C") :
+  btn_id == 3  ? strcpy(str_out, "D") :
+  btn_id == 4  ? strcpy(str_out, "E") :
+  btn_id == 5  ? strcpy(str_out, "F") :
+  btn_id == 6  ? strcpy(str_out, "G") :
+  btn_id == 7  ? strcpy(str_out, "H") :
+  btn_id == 8  ? strcpy(str_out, "I") :
+  btn_id == 9  ? strcpy(str_out, "J") :
+  btn_id == 10 ? strcpy(str_out, "K") :
+  btn_id == 11 ? strcpy(str_out, "L") :
+                 strcpy(str_out, "?");
+);
+
+function state_to_str(st, str_out) (
+  st == STATE_EMPTY         ? strcpy(str_out, "EMPTY") :
+  st == STATE_REC_ARMED     ? strcpy(str_out, "ARMED REC") :
+  st == STATE_REC           ? strcpy(str_out, "REC") :
+  st == STATE_PLAY          ? strcpy(str_out, "PLAY") :
+  st == STATE_OVERDUB       ? strcpy(str_out, "OVERDUB") :
+  st == STATE_OVERDUB_ARMED ? strcpy(str_out, "ARMED OD") :
+  st == STATE_REPLACE_ARMED ? strcpy(str_out, "ARMED RPL") :
+  st == STATE_REPLACE       ? strcpy(str_out, "REPLACE") :
+                              strcpy(str_out, "?");
+);
+
+function pack_midi_sig(msb, lsb, pc) (
+  msb * 16384 + lsb * 128 + pc;
+);
+
+function set_casio_sig(id, msb, lsb, pc) local(p) (
+  p = MEM_CASIO_SIGS + id * 3;
+  p[0] = msb;
+  p[1] = lsb;
+  p[2] = pc;
+);
+
+function match_casio_sig(msb, lsb, pc) local(i, p, found, eff_lsb) (
+  found = -1;
+  eff_lsb = lsb < 0 ? 0 : lsb;
+
+  // 1. Check custom learned exact signatures first (if any were learned)
+  i = 0;
+  loop(NUM_TRACKS,
+    p = MEM_CASIO_SIGS + i * 3;
+    (p[0] >= 0 && p[0] == msb && p[1] == eff_lsb && p[2] == pc) ? (
+      found = i;
+    );
+    i += 1;
+  );
+
+  // 2. Category-based Casio CTK-6000 mapping (handles all intermediate dial tones)
+  found < 0 && msb >= 0 ? (
+    msb == 100 || eff_lsb == 99 ? (
+      found = 11; // L: USER Tones
+    ) : (msb == 0 && eff_lsb == 96) ? (
+      found = 2;  // C: DRAWBAR ORGAN (MSB 0, LSB 96)
+    ) : (msb == 0 || msb == 120) ? (
+      found = 10; // K: GM Tones (MSB 0) & Drum Sets (MSB 120)
+    ) : (
+      // Casio AHL internal banks (MSB 1, 2, 3, 16, 32, 35, etc.) grouped by PC category
+      pc <= 3   ? found = 0 : // A: PIANO
+      pc <= 7   ? found = 1 : // B: E.PIANO (incl. Harpsichord/Clavi)
+      pc <= 15  ? found = 9 : // J: ETHNIC / CHROMATIC PERC / VARIOUS
+      pc <= 23  ? found = 2 : // C: ORGAN
+      pc <= 31  ? found = 3 : // D: GUITAR
+      pc <= 39  ? found = 4 : // E: BASS
+      pc <= 55  ? found = 5 : // F: STRINGS / ENSEMBLE
+      pc <= 63  ? found = 6 : // G: BRASS
+      pc <= 79  ? found = 7 : // H: REED / PIPE
+      pc <= 103 ? found = 8 : // I: SYNTH
+                  found = 9;  // J: ETHNIC / PERC / SFX (104..127)
+    );
+  );
+
+  found;
+);
+
+function find_track_by_btn(btn_id) local(i, found) (
+  found = -1;
+  i = 0;
+  loop(NUM_TRACKS,
+    tr_get(i, TR_BUTTON) == btn_id ? (
+      found = i;
+    );
+    i += 1;
+  );
+  found;
+);
+
+function get_int_ts_den() (
+  p_int_ts_den == 0 ? 2 :
+  p_int_ts_den == 1 ? 4 :
+  p_int_ts_den == 2 ? 8 : 16;
+);
+
+function get_eff_tempo() (
+  p_clock_mode == 1 ? min(300.0, max(20.0, p_int_bpm)) : max(20.0, tempo > 0 ? tempo : 120.0);
+);
+
+function get_eff_ts_num() (
+  p_clock_mode == 1 ? min(16, max(1, floor(p_int_ts_num + 0.5))) : max(1, ts_num > 0 ? ts_num : 4);
+);
+
+function get_eff_ts_den() (
+  p_clock_mode == 1 ? get_int_ts_den() : (ts_denom > 0 ? ts_denom : 4);
+);
+
+function compute_bar_samples() local(eff_tempo, eff_ts_num, eff_ts_den) (
+  eff_tempo = get_eff_tempo();
+  eff_ts_num = get_eff_ts_num();
+  eff_ts_den = get_eff_ts_den();
+  beat_samples = max(64, floor((60.0 / eff_tempo) * (4.0 / eff_ts_den) * srate));
+  bar_samples = max(XFADE_SAMPLES * 4, beat_samples * eff_ts_num);
+);
+
+function calc_loop_len(bars) (
+  min(max_track_frames, max(XFADE_SAMPLES * 4, bars * bar_samples));
+);
+
+function part_bars(p) (
+  max(1, min(MAX_BARS, floor(pm_get(p, PM_BARS) + 0.5)));
+);
+
+// Effective Bar Count of a Track in the active Part (0 = Follow Part)
+function tr_eff_bars(t) local(b) (
+  b = tr_get(t, TR_BARS);
+  b >= 1 ? min(MAX_BARS, floor(b + 0.5)) : part_bars(active_part);
+);
+
+function slot_has_content(p, t) (
+  slp_get(p, t, TR_HAS_AUDIO) || slp_get(p, t, TR_STATE) != STATE_EMPTY;
+);
+
+function part_has_content(p) local(i, res) (
+  res = 0;
+  i = 0;
+  loop(NUM_TRACKS,
+    slot_has_content(p, i) ? res = 1;
+    i += 1;
+  );
+  res;
+);
+
+function track_empty_all_parts(t) local(p, res) (
+  res = 1;
+  p = 0;
+  loop(NUM_PARTS,
+    slot_has_content(p, t) ? res = 0;
+    p += 1;
+  );
+  res;
+);
+
+function any_track_has_audio() local(i, res) (
+  res = 0;
+  i = 0;
+  loop(NUM_TRACKS,
+    (tr_get(i, TR_HAS_AUDIO) || tr_get(i, TR_STATE) == STATE_REC) ? (
+      res = 1;
+    );
+    i += 1;
+  );
+  res;
+);
+
+// Quick Bar Count presets (2, 4, 6, 8, 16): next preset above cur, wrapping to 2
+function next_bar_preset(cur) (
+  cur < 2  ? 2 :
+  cur < 4  ? 4 :
+  cur < 6  ? 6 :
+  cur < 8  ? 8 :
+  cur < 16 ? 16 :
+             2;
+);
+
+// --- Casio Rhythm A..F signatures (Channel 4 burst, docs/casio-ctk6000-midi.md section 1b) ---
+function set_rhythm_sig(id, msb, lsb, pc) local(p) (
+  p = MEM_RHYTHM_SIGS + id * 3;
+  p[0] = msb;
+  p[1] = lsb;
+  p[2] = pc;
+);
+
+function match_rhythm_sig(sig) local(i, p, found) (
+  found = -1;
+  // 1. Learned overrides first
+  i = 0;
+  loop(NUM_PARTS,
+    p = MEM_RHYTHM_SIGS + i * 3;
+    found < 0 && p[0] >= 0 && pack_midi_sig(p[0], p[1], p[2]) == sig ? found = i;
+    i += 1;
+  );
+  // 2. Verified factory defaults (A: 8/0/4, B: 2/0/66, C: 10/0/0, D: 2/0/73, E: 2/0/4, F: 2/0/0)
+  found < 0 ? (
+    sig == pack_midi_sig(8, 0, 4)   ? found = 0 :
+    sig == pack_midi_sig(2, 0, 66)  ? found = 1 :
+    sig == pack_midi_sig(10, 0, 0)  ? found = 2 :
+    sig == pack_midi_sig(2, 0, 73)  ? found = 3 :
+    sig == pack_midi_sig(2, 0, 4)   ? found = 4 :
+    sig == pack_midi_sig(2, 0, 0)   ? found = 5;
+  );
+  found;
+);
+
+function get_grid_samples() (
+  p_rec_quantize == 0 ? 1 :
+  p_rec_quantize == 1 ? max(64, bar_samples) :
+  p_rec_quantize == 2 ? max(64, floor(bar_samples * 0.5)) :
+  p_rec_quantize == 3 ? max(64, beat_samples) :
+                        max(32, floor(beat_samples * 0.5));
+);
+
+function tr_midi_ch(t) (
+  tr_get(t, TR_INPUT_MODE) == 0 ? 10 : 9;
+);
+
+function flush_midi_track_notes(t, offset) local(p, base, m_ch) (
+  base = t * 128;
+  m_ch = tr_midi_ch(t);
+  p = 0;
+  loop(128,
+    MEM_MIDI_ACTIVE_NOTES[base + p] ? (
+      midisend(max(0, offset), 0x80 | m_ch, p, 0);
+      MEM_MIDI_ACTIVE_NOTES[base + p] = 0;
+    );
+    MEM_MIDI_PENDING_NOTE[base + p] = -1;
+    p += 1;
+  );
+);
+
+function get_midi_quant_step(t) local(qm, eff_ts_num) (
+  qm = tr_get(t, TR_MIDI_QUANT);
+  eff_ts_num = get_eff_ts_num();
+  qm == 0 ? max(32, floor(bar_samples / (eff_ts_num * 4))) :
+  qm == 1 ? max(32, floor(bar_samples / (eff_ts_num * 2))) :
+  qm == 2 ? max(32, floor(bar_samples / (eff_ts_num * 3))) :
+            1;
+);
+
+function record_midi_note_on(t, pitch, vel) local(L, pos, q_step, q_pos, cnt, p_midi, def_dur) (
+  L = tr_get(t, TR_LEN_SAMPLES);
+  L <= 0 ? L = calc_loop_len(tr_eff_bars(t));
+  cnt = tr_get(t, TR_MIDI_COUNT);
+  cnt < MAX_MIDI_NOTES ? (
+    pos = pos_mod(part_pos, L);
+    q_step = get_midi_quant_step(t);
+    q_pos = q_step > 1 ? (floor((pos + q_step * 0.5) / q_step) * q_step) % L : pos;
+    def_dur = q_step > 1 ? max(64, floor(q_step * 0.8)) : max(64, floor(beat_samples * 0.25));
+    p_midi = tr_midi_ptr(t) + cnt * 4;
+    p_midi[0] = q_pos;
+    p_midi[1] = def_dur;
+    p_midi[2] = pitch;
+    p_midi[3] = vel;
+    MEM_MIDI_PENDING_NOTE[t * 128 + pitch] = cnt;
+    tr_set(t, TR_MIDI_COUNT, cnt + 1);
+    tr_set(t, TR_HAS_AUDIO, 1);
+    tr_set(t, TR_PEAK_METER, max(tr_get(t, TR_PEAK_METER), vel / 127.0));
+  );
+);
+
+function record_midi_note_off(t, pitch) local(idx, L, pos, p_midi, start_s, dur) (
+  idx = MEM_MIDI_PENDING_NOTE[t * 128 + pitch];
+  idx >= 0 && idx < tr_get(t, TR_MIDI_COUNT) ? (
+    L = tr_get(t, TR_LEN_SAMPLES);
+    L > 0 ? (
+      pos = pos_mod(part_pos, L);
+      p_midi = tr_midi_ptr(t) + idx * 4;
+      start_s = p_midi[0];
+      dur = (pos - start_s + L) % L;
+      dur > 32 && dur < L ? (
+        p_midi[1] = dur;
+      );
+    );
+    MEM_MIDI_PENDING_NOTE[t * 128 + pitch] = -1;
+  );
+);
+
+// Reset one (Part, Track) slot's recording state and reclaim its pool slice (no MIDI flush / pedal bookkeeping)
+function clear_slot(p, t) local(sp) (
+  pool_free(p, t);
+  sp = slp_ptr(p, t);
+  sp[TR_STATE] = STATE_EMPTY;
+  sp[TR_ARM_ACTION] = ARM_NONE;
+  sp[TR_HAS_AUDIO] = 0;
+  sp[TR_LEN_SAMPLES] = 0;
+  sp[TR_REC_COUNT] = 0;
+  sp[TR_REC_START] = 0;
+  sp[TR_REC_VALID_LEN] = 0;
+  sp[TR_TAIL_REM] = 0;
+  sp[TR_OVERDUB_ENV] = 0;
+  sp[TR_MIDI_COUNT] = 0;
+  memset(slp_peaks_ptr(p, t), 0, PEAK_BINS * 2);
+);
+
+function clear_track(t) (
+  flush_midi_track_notes(t, block_sample_idx);
+  clear_slot(active_part, t);
+  tr_set(t, TR_PEAK_METER, 0);
+  active_pedal_track == t ? (
+    active_pedal_track = -1;
+  );
+  undo_valid && undo_track == t ? (
+    undo_valid = 0;
+  );
+);
+
+// Clear Part: clears only the given Part's recordings (Bar Count, tempo and Track overrides are kept)
+function clear_part(p) local(i) (
+  i = 0;
+  loop(NUM_TRACKS,
+    p == active_part ? clear_track(i) : clear_slot(p, i);
+    i += 1;
+  );
+  p == active_part ? (
+    undo_valid = 0;
+    undo_track = -1;
+    active_pedal_track = -1;
+  );
+);
+
+// Clear All: clears recordings in all 6 Parts
+function clear_all_tracks() local(p) (
+  pool_reset(); // whole pool is released at once, no compaction needed
+  p = 0;
+  loop(NUM_PARTS,
+    clear_part(p);
+    p += 1;
+  );
+  pending_part = -1;
+  undo_valid = 0;
+  undo_track = -1;
+  active_pedal_track = -1;
+);
+
+function save_undo_snapshot(t) local(len, buf, p_peaks, mcnt) (
+  len = tr_get(t, TR_LEN_SAMPLES);
+  len > 0 && len <= max_track_frames ? (
+    tr_get(t, TR_IS_MIDI) ? (
+      mcnt = tr_get(t, TR_MIDI_COUNT);
+      memcpy(MEM_UNDO_MIDI, tr_midi_ptr(t), mcnt * 4);
+      undo_is_midi = 1;
+      undo_midi_count = mcnt;
+    ) : (
+      buf = tr_buf_ptr(t);
+      memcpy(MEM_UNDO_BUFFER, buf, len * 2);
+      p_peaks = tr_peaks_ptr(t);
+      memcpy(MEM_UNDO_PEAKS, p_peaks, PEAK_BINS * 2);
+      undo_is_midi = 0;
+      undo_midi_count = 0;
+    );
+    undo_part = active_part;
+    undo_track = t;
+    undo_len = len;
+    undo_rec_start = tr_get(t, TR_REC_START);
+    undo_rec_valid_len = tr_get(t, TR_REC_VALID_LEN);
+    undo_valid = 1;
+  );
+);
+
+function apply_undo() local(buf, p_peaks, ok) (
+  undo_valid && undo_part == active_part && undo_track >= 0 && undo_track < NUM_TRACKS ? (
+    undo_len <= 0 ? (
+      // Undoing a first-pass recording clears the track and reclaims/compacts pool memory
+      clear_track(undo_track);
+      undo_valid = 0;
+    ) : (
+      flush_midi_track_notes(undo_track, block_sample_idx);
+      ok = 1;
+      undo_is_midi ? (
+        memcpy(tr_midi_ptr(undo_track), MEM_UNDO_MIDI, undo_midi_count * 4);
+        tr_set(undo_track, TR_MIDI_COUNT, undo_midi_count);
+      ) : (
+        slp_get(active_part, undo_track, TR_POOL_CAP) < undo_len ? (
+          ok = pool_alloc(active_part, undo_track, undo_len);
+        );
+        ok ? (
+          buf = tr_buf_ptr(undo_track);
+          memcpy(buf, MEM_UNDO_BUFFER, undo_len * 2);
+          p_peaks = tr_peaks_ptr(undo_track);
+          memcpy(p_peaks, MEM_UNDO_PEAKS, PEAK_BINS * 2);
+        );
+      );
+      ok ? (
+        tr_set(undo_track, TR_LEN_SAMPLES, undo_len);
+        tr_set(undo_track, TR_REC_START, undo_rec_start);
+        tr_set(undo_track, TR_REC_VALID_LEN, undo_rec_valid_len);
+        tr_set(undo_track, TR_STATE, STATE_PLAY);
+        tr_set(undo_track, TR_ARM_ACTION, ARM_NONE);
+        tr_set(undo_track, TR_HAS_AUDIO, 1);
+        tr_set(undo_track, TR_TAIL_REM, 0);
+      );
+      undo_valid = 0;
+    );
+  );
+);
+
+function update_peak_bin(t, wpos, len, valL, valR) local(bin, p) (
+  len > 0 ? (
+    bin = floor((wpos * PEAK_BINS) / len);
+    bin = max(0, min(PEAK_BINS - 1, bin));
+    p = tr_peaks_ptr(t) + bin * 2;
+    p[0] = max(p[0], abs(valL));
+    p[1] = max(p[1], abs(valR));
+  );
+);
+
+function apply_loop_crossfade(t) local(buf, pre, pre_pos, L, rec_start, valid_len, xf, k, idx, pk, alpha, gain) (
+  buf = tr_buf_ptr(t);
+  pre = tr_preroll_ptr(t);
+  pre_pos = tr_get(t, TR_PREROLL_POS);
+  L = tr_get(t, TR_LEN_SAMPLES);
+  rec_start = tr_get(t, TR_REC_START);
+  valid_len = tr_get(t, TR_REC_VALID_LEN);
+
+  L > 8 && valid_len > 4 ? (
+    valid_len >= L ? (
+      // Full loop recorded: 64-sample seam crossfade from loop end into pre-roll before rec_start
+      xf = min(XFADE_SAMPLES, floor(L / 4));
+      k = 0;
+      loop(xf,
+        idx = (rec_start - xf + k + L) % L;
+        pk = (pre_pos - xf + k + PREROLL_LEN) & (PREROLL_LEN - 1);
+        alpha = (k + 1) / (xf + 1);
+        buf[idx * 2]     = buf[idx * 2]     * (1.0 - alpha) + pre[pk * 2]     * alpha;
+        buf[idx * 2 + 1] = buf[idx * 2 + 1] * (1.0 - alpha) + pre[pk * 2 + 1] * alpha;
+        k += 1;
+      );
+    ) : (
+      // Early stop before full bars: fade in start and fade out tail to prevent clicks
+      xf = min(XFADE_SAMPLES, floor(valid_len / 2));
+      k = 0;
+      loop(xf,
+        gain = (k + 1) / (xf + 1);
+        idx = (rec_start + k) % L;
+        buf[idx * 2]     *= gain;
+        buf[idx * 2 + 1] *= gain;
+
+        idx = (rec_start + valid_len - 1 - k + L) % L;
+        buf[idx * 2]     *= gain;
+        buf[idx * 2 + 1] *= gain;
+        k += 1;
+      );
+    );
+  );
+);
+
+// Returns 1 if capture started, 0 if the shared audio pool is exhausted (track stays EMPTY)
+function begin_track_rec(t) local(bars, L, p_peaks, pos, ok) (
+  bars = tr_eff_bars(t);
+  L = calc_loop_len(bars);
+  flush_midi_track_notes(t, block_sample_idx);
+  ok = tr_get(t, TR_IS_MIDI) ? (pool_free(active_part, t); 1) : pool_alloc(active_part, t, L);
+
+  ok ? (
+    p_peaks = tr_peaks_ptr(t);
+    memset(p_peaks, 0, PEAK_BINS * 2);
+    pos = pos_mod(part_pos, L);
+    tr_set(t, TR_LEN_SAMPLES, L);
+    tr_set(t, TR_REC_START, pos);
+    tr_set(t, TR_REC_COUNT, 0);
+    tr_set(t, TR_REC_VALID_LEN, 0);
+    tr_set(t, TR_TAIL_REM, 0);
+    tr_set(t, TR_HAS_AUDIO, 0);
+    tr_set(t, TR_MIDI_COUNT, 0);
+    tr_set(t, TR_ARM_ACTION, ARM_NONE);
+    tr_set(t, TR_STATE, STATE_REC);
+    pm_set(active_part, PM_EDITED, 1); // recorded material locks the Part tempo (no inheritance)
+  ) : (
+    tr_set(t, TR_LEN_SAMPLES, 0);
+    tr_set(t, TR_ARM_ACTION, ARM_NONE);
+    tr_set(t, TR_STATE, STATE_EMPTY);
+    active_pedal_track == t ? active_pedal_track = -1;
+  );
+  ok;
+);
+
+function finish_track_rec(t) local(rec_count, tail_n) (
+  rec_count = tr_get(t, TR_REC_COUNT);
+  tr_set(t, TR_ARM_ACTION, ARM_NONE);
+  tr_get(t, TR_IS_MIDI) ? (
+    tr_get(t, TR_MIDI_COUNT) <= 0 && rec_count <= 0 ? (
+      clear_track(t);
+    ) : (
+      tr_set(t, TR_HAS_AUDIO, tr_get(t, TR_MIDI_COUNT) > 0 ? 1 : 0);
+      tr_set(t, TR_ON, 1);
+      tr_set(t, TR_STATE, STATE_PLAY);
+      tr_set(t, TR_TAIL_REM, 0);
+      tr_set(t, TR_REC_COUNT, 0);
+      undo_part = active_part;
+      undo_track = t;
+      undo_len = 0; // first-pass undo clears and reclaims
+      undo_valid = 1;
+    );
+  ) : (
+    rec_count <= 0 ? (
+      clear_track(t);
+    ) : (
+      tr_set(t, TR_HAS_AUDIO, 1);
+      tr_set(t, TR_ON, 1);
+      tr_set(t, TR_STATE, STATE_PLAY);
+      undo_part = active_part;
+      undo_track = t;
+      undo_len = 0; // first-pass undo clears and reclaims pool slice
+      undo_valid = 1;
+      tail_n = min(lat_samples, rec_count);
+      tail_n > 0 ? (
+        tr_set(t, TR_TAIL_REM, tail_n);
+      ) : (
+        tr_set(t, TR_TAIL_REM, 0);
+        tr_set(t, TR_REC_COUNT, 0);
+        apply_loop_crossfade(t);
+      );
+    );
+  );
+);
+
+function begin_track_replace(t) (
+  save_undo_snapshot(t);
+  flush_midi_track_notes(t, block_sample_idx);
+  tr_get(t, TR_IS_MIDI) ? (
+    tr_set(t, TR_MIDI_COUNT, 0);
+  );
+  tr_set(t, TR_OVERDUB_ENV, 0);
+  tr_set(t, TR_REC_COUNT, 0);
+  tr_set(t, TR_TAIL_REM, 0);
+  tr_set(t, TR_ARM_ACTION, ARM_NONE);
+  tr_set(t, TR_STATE, STATE_REPLACE);
+);
+
+function finish_track_replace(t) (
+  tr_set(t, TR_ARM_ACTION, ARM_NONE);
+  tr_set(t, TR_STATE, STATE_PLAY);
+  tr_set(t, TR_HAS_AUDIO, 1);
+  tr_set(t, TR_ON, 1);
+  tr_get(t, TR_IS_MIDI) ? (
+    tr_set(t, TR_TAIL_REM, 0);
+  ) : (
+    tr_set(t, TR_TAIL_REM, lat_samples);
+    tr_set(t, TR_REC_COUNT, 0);
+    lat_samples <= 0 ? apply_loop_crossfade(t);
+  );
+);
+
+function begin_track_overdub(t) (
+  save_undo_snapshot(t);
+  tr_set(t, TR_OVERDUB_ENV, 0);
+  tr_set(t, TR_ARM_ACTION, ARM_NONE);
+  tr_set(t, TR_STATE, STATE_OVERDUB);
+);
+
+function handle_casio_button(btn_id, sig) local(target, old_btn, other, prev_sig) (
+  last_casio_btn = btn_id;
+  prev_sig = MEM_BTN_LAST_SIG[btn_id];
+  MEM_BTN_LAST_SIG[btn_id] = sig;
+
+  learn_track >= 0 && learn_track < NUM_TRACKS ? (
+    old_btn = tr_get(learn_track, TR_BUTTON);
+    other = find_track_by_btn(btn_id);
+    other >= 0 && other != learn_track ? (
+      tr_set(other, TR_BUTTON, old_btn);
+    );
+    tr_set(learn_track, TR_BUTTON, btn_id);
+    learn_track = -1;
+  ) : (
+    target = find_track_by_btn(btn_id);
+    target >= 0 ? (
+      target != selected_track ? (
+        selected_track = target;
+      ) : (prev_sig == -1 || prev_sig == sig) ? (
+        // Same signature pressed again (physical button repeat) -> toggle ON/OFF
+        // Different signature in same category (data wheel turned) -> update last sig without muting
+        tr_set(target, TR_ON, 1 - tr_get(target, TR_ON));
+      );
+    );
+  );
+);
+
+function handle_pedal_down() local(t, st) (
+  t = selected_track;
+  st = tr_get(t, TR_STATE);
+  st == STATE_EMPTY ? (
+    active_pedal_track = t;
+    p_rec_quantize == 0 ? (
+      !any_track_has_audio() && !(play_state & 1) ? (
+        // Nothing recorded in this Part and transport stopped: restart the Part at Bar 1, Beat 1
+        part_origin = master_sample_pos;
+        part_pos = 0;
+        prev_bar_pos = 0;
+        prev_beat_pos = 0;
+        prev_grid_pos = 0;
+      );
+      begin_track_rec(t);
+    ) : (
+      tr_set(t, TR_ARM_ACTION, ARM_NONE);
+      tr_set(t, TR_STATE, STATE_REC_ARMED);
+    );
+  ) : st == STATE_PLAY ? (
+    active_pedal_track = t;
+    p_replace_mode == 1 ? (
+      p_rec_quantize == 0 ? (
+        begin_track_replace(t);
+      ) : (
+        tr_set(t, TR_ARM_ACTION, ARM_NONE);
+        tr_set(t, TR_STATE, STATE_REPLACE_ARMED);
+      );
+    ) : (
+      p_rec_quantize == 0 ? (
+        begin_track_overdub(t);
+      ) : (
+        tr_set(t, TR_ARM_ACTION, ARM_NONE);
+        tr_set(t, TR_STATE, STATE_OVERDUB_ARMED);
+      );
+    );
+  );
+);
+
+function handle_pedal_up() local(t, st, tail_n) (
+  t = active_pedal_track >= 0 ? active_pedal_track : selected_track;
+  active_pedal_track = -1;
+  st = tr_get(t, TR_STATE);
+  st == STATE_REC_ARMED ? (
+    tr_set(t, TR_ARM_ACTION, ARM_NONE);
+    tr_set(t, TR_STATE, STATE_EMPTY);
+  ) : (st == STATE_OVERDUB_ARMED || st == STATE_REPLACE_ARMED) ? (
+    tr_set(t, TR_ARM_ACTION, ARM_NONE);
+    tr_set(t, TR_STATE, STATE_PLAY);
+  ) : st == STATE_REC ? (
+    p_rec_quantize == 0 ? (
+      finish_track_rec(t);
+    ) : (
+      tr_set(t, TR_ARM_ACTION, ARM_STOP_REC);
+    );
+  ) : st == STATE_OVERDUB ? (
+    p_rec_quantize == 0 ? (
+      tr_set(t, TR_ARM_ACTION, ARM_NONE);
+      tr_set(t, TR_STATE, STATE_PLAY);
+      tail_n = tr_get(t, TR_IS_MIDI) ? 0 : lat_samples;
+      tr_set(t, TR_TAIL_REM, tail_n);
+    ) : (
+      tr_set(t, TR_ARM_ACTION, ARM_STOP_OVERDUB);
+    );
+  ) : st == STATE_REPLACE ? (
+    p_rec_quantize == 0 ? (
+      finish_track_replace(t);
+    ) : (
+      tr_set(t, TR_ARM_ACTION, ARM_STOP_REPLACE);
+    );
+  );
+);
+
+// --- Song Part switching (ticket 04, ADR-0002) ---
+
+// Commit a pending latency tail / loop seam crossfade on a track of the active Part right now
+function force_finalize_track(t) (
+  (tr_get(t, TR_TAIL_REM) > 0 || tr_get(t, TR_REC_COUNT) > 0) ? (
+    (!tr_get(t, TR_IS_MIDI) && tr_get(t, TR_REC_COUNT) > 0 && tr_get(t, TR_HAS_AUDIO)) ? (
+      apply_loop_crossfade(t);
+    );
+    tr_set(t, TR_TAIL_REM, 0);
+    tr_set(t, TR_REC_COUNT, 0);
+  );
+);
+
+// Load a Part's BPM / Measure into the Internal clock parameters (used in Internal clock mode)
+function apply_part_tempo(p) (
+  p_int_bpm = min(300.0, max(20.0, pm_get(p, PM_BPM)));
+  p_int_ts_num = min(16, max(1, floor(pm_get(p, PM_TS_NUM) + 0.5)));
+  p_int_ts_den = min(3, max(0, floor(pm_get(p, PM_TS_DEN) + 0.5)));
+  part_slider_sync = 1; // @gfx notifies the host of the parameter change
+  compute_bar_samples();
+);
+
+function execute_part_switch(p) local(t, st, arm_act, xfer_t, from_p) (
+  (p >= 0 && p < NUM_PARTS && p != active_part) ? (
+    from_p = active_part;
+    xfer_t = -1;
+
+    // 1. Close the outgoing Part: armed states revert, active captures stop on this boundary.
+    //    The pedal-held track (armed or still capturing) transfers to the destination Part.
+    t = 0;
+    loop(NUM_TRACKS,
+      st = tr_get(t, TR_STATE);
+      arm_act = tr_get(t, TR_ARM_ACTION);
+      (t == active_pedal_track &&
+        (st == STATE_REC_ARMED || st == STATE_OVERDUB_ARMED || st == STATE_REPLACE_ARMED ||
+         ((st == STATE_REC || st == STATE_OVERDUB || st == STATE_REPLACE) && arm_act == ARM_NONE))) ? (
+        xfer_t = t;
+      );
+      st == STATE_REC_ARMED ? (
+        tr_set(t, TR_ARM_ACTION, ARM_NONE);
+        tr_set(t, TR_STATE, STATE_EMPTY);
+      ) : (st == STATE_OVERDUB_ARMED || st == STATE_REPLACE_ARMED) ? (
+        tr_set(t, TR_ARM_ACTION, ARM_NONE);
+        tr_set(t, TR_STATE, STATE_PLAY);
+      ) : st == STATE_REC ? (
+        finish_track_rec(t);
+      ) : st == STATE_OVERDUB ? (
+        tr_set(t, TR_ARM_ACTION, ARM_NONE);
+        tr_set(t, TR_STATE, STATE_PLAY);
+      ) : st == STATE_REPLACE ? (
+        finish_track_replace(t);
+      );
+      force_finalize_track(t);
+      flush_midi_track_notes(t, block_sample_idx);
+      t += 1;
+    );
+
+    // 2. Activate the destination Part at Bar 1, Beat 1
+    undo_valid = 0;
+    undo_track = -1;
+    active_part = p;
+    pending_part = -1;
+    // An empty Part whose tempo was never edited inherits the outgoing Part's tempo / measure
+    (!part_has_content(p) && !pm_get(p, PM_EDITED)) ? (
+      pm_set(p, PM_BPM, pm_get(from_p, PM_BPM));
+      pm_set(p, PM_TS_NUM, pm_get(from_p, PM_TS_NUM));
+      pm_set(p, PM_TS_DEN, pm_get(from_p, PM_TS_DEN));
+    );
+    p_clock_mode == 1 ? apply_part_tempo(p);
+    part_origin = master_sample_pos;
+    part_pos = 0;
+    prev_bar_pos = 0;
+    prev_beat_pos = 0;
+    prev_grid_pos = 0;
+
+    // De-click: ramp from the last outgoing loop output into the new Part
+    part_xf_hold_L = last_loop_L;
+    part_xf_hold_R = last_loop_R;
+    part_xf = 0;
+
+    t = 0;
+    loop(NUM_TRACKS,
+      tr_set(t, TR_ARM_ACTION, ARM_NONE);
+      tr_set(t, TR_TAIL_REM, 0);
+      tr_set(t, TR_REC_COUNT, 0);
+      t += 1;
+    );
+
+    // 3. Armed-record transfer: capture starts on Bar 1, Beat 1 of the destination Part
+    active_pedal_track = -1;
+    xfer_t >= 0 ? (
+      active_pedal_track = xfer_t;
+      st = tr_get(xfer_t, TR_STATE);
+      st == STATE_EMPTY ? (
+        begin_track_rec(xfer_t);
+      ) : st == STATE_PLAY ? (
+        p_replace_mode == 1 ? (
+          begin_track_replace(xfer_t);
+        ) : (
+          begin_track_overdub(xfer_t);
+        );
+      );
+    );
+  );
+);
+
+// from_hw = 1 for Casio Rhythm triggers (switch-only: never cancels by re-pressing)
+function request_part_switch(p, from_hw) (
+  (p >= 0 && p < NUM_PARTS) ? (
+    p == active_part ? (
+      pending_part = -1;            // selecting the active Part cancels an armed switch
+    ) : p == pending_part ? (
+      !from_hw ? pending_part = -1; // clicking the armed Part again cancels it (UI only)
+    ) : p_rec_quantize == 0 ? (
+      execute_part_switch(p);
+    ) : (
+      pending_part = p;
+    );
+  );
+);
+
+function handle_rhythm(sig) local(p, i, q) (
+  last_rhythm_sig = sig;
+  learn_part >= 0 && learn_part < NUM_PARTS ? (
+    // Learn: bind this Channel 4 signature to learn_part (removing it from other Parts first)
+    i = 0;
+    loop(NUM_PARTS,
+      q = MEM_RHYTHM_SIGS + i * 3;
+      (q[0] >= 0 && pack_midi_sig(q[0], q[1], q[2]) == sig) ? set_rhythm_sig(i, -1, -1, -1);
+      i += 1;
+    );
+    set_rhythm_sig(learn_part, floor(sig / 16384), floor(sig / 128) % 128, sig % 128);
+    last_rhythm_part = learn_part;
+    learn_part = -1;
+  ) : (
+    p = match_rhythm_sig(sig);
+    last_rhythm_part = p;
+    p >= 0 ? request_part_switch(p, 1); // unrecognized signatures (Data Wheel scrolling) are ignored
+  );
+);
+
+function correlate_ch4_rhythm(offset, ev_time, win_samples) (
+  ch1_suppress_until = ev_time + win_samples;
+  (ch1_pend_active && (ev_time - ch1_pend_time) <= win_samples) ? ch1_pend_active = 0;
+  (ch4_pc_time >= 0 && ch4_nrpn_time >= 0 &&
+   abs(ev_time - ch4_pc_time) <= win_samples &&
+   abs(ev_time - ch4_nrpn_time) <= win_samples) ? (
+    queue_midi_event(offset, EVT_RHYTHM, ch4_pc_sig, 0);
+    ch4_pc_time = -1;
+    ch4_nrpn_time = -1;
+  );
+);
+
+function queue_midi_event(offset, evt_type, param, extra) local(idx) (
+  midi_q_count < MAX_MIDI_QUEUE ? (
+    idx = MEM_MIDI_QUEUE + midi_q_count * 4;
+    idx[0] = max(0, offset);
+    idx[1] = evt_type;
+    idx[2] = param;
+    idx[3] = extra;
+    midi_q_count += 1;
+  );
+);
+
+// --- One-time Initialization ---
+!is_initialized ? (
+  is_initialized = 1;
+
+  // Reset custom override slots (-1 = use category rules), per-button last sigs, and per-channel CC0/CC32
+  i = 0;
+  loop(NUM_TRACKS,
+    set_casio_sig(i, -1, -1, -1);
+    MEM_BTN_LAST_SIG[i] = -1;
+    i += 1;
+  );
+  i = 0;
+  loop(16,
+    MEM_CHAN_CC0[i] = -1;
+    MEM_CHAN_CC32[i] = -1;
+    i += 1;
+  );
+
+  i = 0;
+  loop(NUM_TRACKS * 128,
+    MEM_MIDI_ACTIVE_NOTES[i] = 0;
+    MEM_MIDI_PENDING_NOTE[i] = -1;
+    i += 1;
+  );
+
+  selected_track = 0;
+  learn_track = -1;
+  active_pedal_track = -1;
+  pedal_down = 0;
+  last_cc0 = -1;
+  last_cc32 = -1;
+  last_casio_btn = -1;
+  last_casio_msb = -1;
+  last_casio_lsb = -1;
+  last_casio_pc = -1;
+  swallowed_count = 0;
+  undo_valid = 0;
+  undo_part = -1;
+  undo_track = -1;
+  undo_is_midi = 0;
+  undo_midi_count = 0;
+  master_sample_pos = 0;
+  abs_sample_pos = 0;
+  prev_bar_pos = 0;
+  prev_beat_pos = 0;
+  prev_grid_pos = 0;
+  pending_ui_cmd = 0;
+  drag_id = 0;
+  prev_mouse_cap = 0;
+  ui_edit_track = -1;
+  prev_clock_mode = p_clock_mode;
+
+  // Song Parts, shared audio pool, Rhythm trigger state
+  active_part = 0;
+  pending_part = -1;
+  part_origin = 0;
+  part_pos = 0;
+  part_xf = PART_XFADE_SAMPLES;
+  part_xf_hold_L = 0;
+  part_xf_hold_R = 0;
+  part_slider_sync = 0;
+  last_loop_L = 0;
+  last_loop_R = 0;
+  learn_part = -1;
+  pool_full_count = 0;
+  pool_reset();
+  ch1_pend_active = 0;
+  ch1_pend_time = 0;
+  ch1_pend_btn = -1;
+  ch1_pend_sig = -1;
+  ch1_suppress_until = -1;
+  ch4_pc_time = -1;
+  ch4_pc_sig = -1;
+  ch4_nrpn_time = -1;
+  ch4_cc99 = -1;
+  last_rhythm_sig = -1;
+  last_rhythm_part = -1;
+  i = 0;
+  loop(NUM_PARTS,
+    set_rhythm_sig(i, -1, -1, -1);
+    pm_set(i, PM_BARS, 4);
+    pm_set(i, PM_BPM, p_int_bpm);
+    pm_set(i, PM_TS_NUM, p_int_ts_num);
+    pm_set(i, PM_TS_DEN, p_int_ts_den);
+    pm_set(i, PM_EDITED, 0);
+    i += 1;
+  );
+  i = 0;
+  loop(NUM_SLOTS,
+    clear_slot(floor(i / NUM_TRACKS), i % NUM_TRACKS);
+    MEM_SLOT_CONFIG[i * TR_STRIDE + TR_BARS] = 0; // Follow Part
+    i += 1;
+  );
+
+  i = 0;
+  loop(NUM_TRACKS,
+    tr_set(i, TR_VOL, 1.0);
+    tr_set(i, TR_BUTTON, i);
+    tr_set(i, TR_INPUT_MODE, 0);
+    tr_set(i, TR_ON, 1);
+    tr_set(i, TR_MUTE_ENV, 1.0);
+    tr_set(i, TR_PEAK_METER, 0);
+    tr_set(i, TR_PREROLL_POS, 0);
+    tr_set(i, TR_IS_MIDI, 0);
+    tr_set(i, TR_MIDI_QUANT, 0);
+    tr_set(i, TR_COLOR, i % 8);
+    sprintf(100 + i, "Track %02d", i + 1);
+    i += 1;
+  );
+);
+
+compute_bar_samples();
+
+@slider
+p_pedal_mode != prev_pedal_mode ? (
+  p_pedal_mode == 1 && pedal_down ? (
+    handle_pedal_up();
+    pedal_down = 0;
+  );
+  prev_pedal_mode = p_pedal_mode;
+);
+p_clock_mode != prev_clock_mode ? (
+  p_clock_mode == 1 ? apply_part_tempo(active_part);
+  prev_clock_mode = p_clock_mode;
+);
+p_clock_mode == 1 ? (
+  (abs(p_int_bpm - pm_get(active_part, PM_BPM)) > 0.01 ||
+   floor(p_int_ts_num + 0.5) != pm_get(active_part, PM_TS_NUM) ||
+   floor(p_int_ts_den + 0.5) != pm_get(active_part, PM_TS_DEN)) ? (
+    pm_set(active_part, PM_BPM, min(300.0, max(20.0, p_int_bpm)));
+    pm_set(active_part, PM_TS_NUM, min(16, max(1, floor(p_int_ts_num + 0.5))));
+    pm_set(active_part, PM_TS_DEN, min(3, max(0, floor(p_int_ts_den + 0.5))));
+    pm_set(active_part, PM_EDITED, 1);
+  );
+);
+overdub_fb = min(1.0, max(0.0, p_overdub_fb));
+lat_samples = max(0, floor(p_latency_ms * 0.001 * srate));
+master_vol = min(2.0, max(0.0, p_master_vol));
+
+@serialize
+// Format v2 (ticket 07): SER_MAGIC, version, globals, Part metadata, Rhythm Learn overrides,
+// shared Track strips, then every (Part, Track) slot. Empty slots only store their Bar Count override;
+// non-empty slots add lengths, waveform peaks, MIDI loop and stereo audio frames.
+// Legacy saves (no header) start directly with selected_track and are still readable.
+s_reading = file_avail(0) >= 0;
+s_empty_stream = s_reading && file_avail(0) == 0;
+!s_empty_stream ? (
+  s_hdr = SER_MAGIC;
+  file_var(0, s_hdr);
+);
+
+(s_reading && !s_empty_stream) ? (
+  // Rebuild runtime state from scratch: release the shared pool and empty every slot
+  pool_reset();
+  s_i = 0;
+  loop(NUM_SLOTS,
+    clear_slot(floor(s_i / NUM_TRACKS), s_i % NUM_TRACKS);
+    s_i += 1;
+  );
+  s_i = 0;
+  loop(NUM_TRACKS * 128,
+    MEM_MIDI_ACTIVE_NOTES[s_i] = 0;
+    MEM_MIDI_PENDING_NOTE[s_i] = -1;
+    s_i += 1;
+  );
+  pending_part = -1;
+  active_pedal_track = -1;
+  learn_part = -1;
+  undo_valid = 0;
+  undo_track = -1;
+  part_origin = master_sample_pos;
+  part_pos = 0;
+);
+
+s_empty_stream ? (
+  // Nothing to read from an empty project chunk
+  0;
+) : (s_reading && s_hdr != SER_MAGIC) ? (
+  // --- Legacy (pre-Parts) format: selected_track + 12 shared strips, no recordings ---
+  selected_track = max(0, min(NUM_TRACKS - 1, floor(s_hdr)));
+  active_part = 0;
+  pm_set(0, PM_BARS, 4);
+  s_i = 0;
+  loop(NUM_TRACKS,
+    file_var(0, s_bars);
+    file_var(0, s_vol);
+    file_var(0, s_btn);
+    file_var(0, s_in);
+    file_var(0, s_on);
+    file_var(0, s_midi);
+    file_var(0, s_mq);
+    file_var(0, s_col);
+    file_string(0, 100 + s_i);
+    file_avail(0) >= 0 ? (
+      // Old fixed bar presets become Part A overrides (4 bars = Part A default -> Follow Part)
+      slp_set(0, s_i, TR_BARS, (s_bars <= 0 || s_bars == 4) ? 0 : min(MAX_BARS, floor(s_bars + 0.5)));
+      tr_set(s_i, TR_VOL, s_vol);
+      tr_set(s_i, TR_BUTTON, max(0, min(11, s_btn)));
+      tr_set(s_i, TR_INPUT_MODE, s_in ? 1 : 0);
+      tr_set(s_i, TR_ON, s_on ? 1 : 0);
+      tr_set(s_i, TR_MUTE_ENV, s_on ? 1.0 : 0.0);
+      tr_set(s_i, TR_IS_MIDI, s_midi ? 1 : 0);
+      tr_set(s_i, TR_MIDI_QUANT, max(0, min(3, s_mq)));
+      tr_set(s_i, TR_COLOR, max(0, min(7, s_col)));
+      tr_set(s_i, TR_PEAK_METER, 0);
+      strlen(100 + s_i) <= 0 ? sprintf(100 + s_i, "Track %02d", s_i + 1);
+    );
+    s_i += 1;
+  );
+) : (
+  // --- Format v2 ---
+  s_ver = SER_VERSION;
+  file_var(0, s_ver);
+  s_ver_ok = !s_reading || (s_ver >= 2 && s_ver <= SER_VERSION);
+  s_ver_ok ? (
+    file_var(0, selected_track);
+    s_ap = active_part;
+    file_var(0, s_ap);
+    s_reading ? (
+      selected_track = max(0, min(NUM_TRACKS - 1, floor(selected_track)));
+      active_part = max(0, min(NUM_PARTS - 1, floor(s_ap)));
+    );
+
+    // Part metadata
+    s_p = 0;
+    loop(NUM_PARTS,
+      s_pb  = pm_get(s_p, PM_BARS);
+      s_bpm = pm_get(s_p, PM_BPM);
+      s_tsn = pm_get(s_p, PM_TS_NUM);
+      s_tsd = pm_get(s_p, PM_TS_DEN);
+      s_ed  = pm_get(s_p, PM_EDITED);
+      file_var(0, s_pb);
+      file_var(0, s_bpm);
+      file_var(0, s_tsn);
+      file_var(0, s_tsd);
+      file_var(0, s_ed);
+      s_reading ? (
+        pm_set(s_p, PM_BARS, max(1, min(MAX_BARS, floor(s_pb + 0.5))));
+        pm_set(s_p, PM_BPM, min(300.0, max(20.0, s_bpm)));
+        pm_set(s_p, PM_TS_NUM, min(16, max(1, floor(s_tsn + 0.5))));
+        pm_set(s_p, PM_TS_DEN, min(3, max(0, floor(s_tsd + 0.5))));
+        pm_set(s_p, PM_EDITED, s_ed ? 1 : 0);
+      );
+      s_p += 1;
+    );
+
+    // Rhythm A..F Learn overrides
+    s_i = 0;
+    loop(NUM_PARTS * 3,
+      s_v = MEM_RHYTHM_SIGS[s_i];
+      file_var(0, s_v);
+      s_reading ? MEM_RHYTHM_SIGS[s_i] = s_v;
+      s_i += 1;
+    );
+
+    // Shared Track strips
+    s_i = 0;
+    loop(NUM_TRACKS,
+      s_vol  = tr_get(s_i, TR_VOL);
+      s_btn  = tr_get(s_i, TR_BUTTON);
+      s_in   = tr_get(s_i, TR_INPUT_MODE);
+      s_on   = tr_get(s_i, TR_ON);
+      s_midi = tr_get(s_i, TR_IS_MIDI);
+      s_mq   = tr_get(s_i, TR_MIDI_QUANT);
+      s_col  = tr_get(s_i, TR_COLOR);
+      file_var(0, s_vol);
+      file_var(0, s_btn);
+      file_var(0, s_in);
+      file_var(0, s_on);
+      file_var(0, s_midi);
+      file_var(0, s_mq);
+      file_var(0, s_col);
+      file_string(0, 100 + s_i);
+      s_reading ? (
+        tr_set(s_i, TR_VOL, min(2.0, max(0.0, s_vol)));
+        tr_set(s_i, TR_BUTTON, max(0, min(11, s_btn)));
+        tr_set(s_i, TR_INPUT_MODE, s_in ? 1 : 0);
+        tr_set(s_i, TR_ON, s_on ? 1 : 0);
+        tr_set(s_i, TR_MUTE_ENV, s_on ? 1.0 : 0.0);
+        tr_set(s_i, TR_IS_MIDI, s_midi ? 1 : 0);
+        tr_set(s_i, TR_MIDI_QUANT, max(0, min(3, s_mq)));
+        tr_set(s_i, TR_COLOR, max(0, min(7, s_col)));
+        tr_set(s_i, TR_PEAK_METER, 0);
+        strlen(100 + s_i) <= 0 ? sprintf(100 + s_i, "Track %02d", s_i + 1);
+      );
+      s_i += 1;
+    );
+
+    // (Part, Track) slots
+    s_p = 0;
+    loop(NUM_PARTS,
+      s_t = 0;
+      loop(NUM_TRACKS,
+        s_sp  = slp_ptr(s_p, s_t);
+        s_bars = s_sp[TR_BARS];
+        s_len = s_sp[TR_LEN_SAMPLES];
+        s_rs  = s_sp[TR_REC_START];
+        s_vl  = s_sp[TR_REC_VALID_LEN];
+        s_mc  = s_sp[TR_MIDI_COUNT];
+        s_aud = (s_len > 0 && s_sp[TR_POOL_CAP] >= s_len) ? 1 : 0;
+        s_has = (s_sp[TR_HAS_AUDIO] && s_len > 0 && (s_aud || s_mc > 0)) ? 1 : 0;
+        file_var(0, s_bars);
+        file_var(0, s_has);
+        s_reading ? s_sp[TR_BARS] = max(0, min(MAX_BARS, floor(s_bars + 0.5)));
+
+        s_has ? (
+          file_var(0, s_len);
+          file_var(0, s_rs);
+          file_var(0, s_vl);
+          file_var(0, s_mc);
+          file_var(0, s_aud);
+          s_ok = 1;
+          s_reading ? (
+            s_len = max(0, floor(s_len));
+            s_mc = max(0, min(MAX_MIDI_NOTES, floor(s_mc)));
+            s_ok = s_len > 0 && s_len <= max_track_frames;
+            (s_ok && s_aud) ? s_ok = pool_alloc(s_p, s_t, s_len);
+          );
+          file_mem(0, slp_peaks_ptr(s_p, s_t), PEAK_BINS * 2);
+          s_mc > 0 ? file_mem(0, slp_midi_ptr(s_p, s_t), s_mc * 4);
+          s_aud ? (
+            s_ok ? (
+              file_mem(0, slp_buf_ptr(s_p, s_t), s_len * 2);
+            ) : (
+              ser_skip(s_len * 2); // keep the stream aligned if the pool cannot hold this slot
+            );
+          );
+          s_reading ? (
+            s_ok ? (
+              s_sp[TR_STATE] = STATE_PLAY;
+              s_sp[TR_HAS_AUDIO] = 1;
+              s_sp[TR_LEN_SAMPLES] = s_len;
+              s_sp[TR_REC_START] = max(0, min(s_len - 1, floor(s_rs)));
+              s_sp[TR_REC_VALID_LEN] = max(0, min(s_len, floor(s_vl)));
+              s_sp[TR_MIDI_COUNT] = s_mc;
+              s_sp[TR_ARM_ACTION] = ARM_NONE;
+              s_sp[TR_TAIL_REM] = 0;
+              s_sp[TR_REC_COUNT] = 0;
+              s_sp[TR_OVERDUB_ENV] = 0;
+              s_aud ? (
+                // Recalculate waveform peaks if the saved peak table was empty
+                s_pk = slp_peaks_ptr(s_p, s_t);
+                s_pk_max = 0;
+                s_ki = 0;
+                loop(PEAK_BINS * 2,
+                  s_pk_max = max(s_pk_max, s_pk[s_ki]);
+                  s_ki += 1;
+                );
+                s_pk_max <= 0.000001 ? rebuild_slot_peaks(s_p, s_t);
+              );
+            ) : (
+              clear_slot(s_p, s_t);
+              s_sp[TR_BARS] = max(0, min(MAX_BARS, floor(s_bars + 0.5)));
+            );
+          );
+        );
+        s_t += 1;
+      );
+      s_p += 1;
+    );
+    s_reading ? (
+      p_clock_mode == 1 ? apply_part_tempo(active_part);
+      compute_bar_samples();
+    );
+  );
+);
+
+@block
+compute_bar_samples();
+mute_ramp_step = 1.0 / max(1, floor(0.005 * srate));
+lat_samples = max(0, floor(p_latency_ms * 0.001 * srate));
+overdub_fb = min(1.0, max(0.0, p_overdub_fb));
+master_vol = min(2.0, max(0.0, p_master_vol));
+
+// Lock internal clock to REAPER timeline when in Sync DAW mode and transport is playing
+(p_clock_mode == 0 && (play_state & 1)) ? (
+  eff_tempo = get_eff_tempo();
+  reaper_sample_pos = max(0, floor(beat_position * (60.0 / eff_tempo) * srate + 0.5));
+  pos_diff = abs(reaper_sample_pos - master_sample_pos);
+  pos_diff > 2 ? (
+    master_sample_pos = reaper_sample_pos;
+    master_sample_pos < part_origin ? (
+      part_origin = master_sample_pos;
+      part_pos = 0;
+    ) : (
+      part_pos = master_sample_pos - part_origin;
+    );
+  );
+);
+
+// Publish gmem state for companion Auto-Arm ReaScript (Ticket 08)
+gmem[0] = 1;
+gmem[1] = p_auto_arm ? 1 : 0;
+gmem[2] = selected_track;
+gmem[3] = tr_get(selected_track, TR_INPUT_MODE);
+gmem[4] = tr_get(selected_track, TR_IS_MIDI);
+gmem[5] += 1;
+
+// Parse incoming MIDI (incl. SysEx via midirecv_buf) and queue events sample-accurately for @sample
+midi_q_count = 0;
+midi_q_cursor = 0;
+block_sample_idx = 0;
+sel_is_midi = tr_get(selected_track, TR_IS_MIDI);
+rhythm_win_samples = max(64, floor(RHYTHM_WINDOW_SEC * srate));
+
+while ((rx_len = midirecv_buf(offset, MEM_MIDI_RXBUF, MIDI_RXBUF_LEN)) > 0) (
+  ev_time = abs_sample_pos + max(0, offset);
+
+  (rx_len == 1 && MEM_MIDI_RXBUF[0] != 0xF0) ? (
+    // Forward 1-byte MIDI realtime messages (Clock 0xF8, Start/Stop, etc.) intact
+    midisend_buf(offset, MEM_MIDI_RXBUF, 1);
+  ) : (rx_len >= 1 && MEM_MIDI_RXBUF[0] == 0xF0) ? (
+    // Swallow Casio Rhythm Effect/Reverb SysEx (F0 7F 7F 04 05 ... F7); forward other SysEx
+    (rx_len >= 5 && MEM_MIDI_RXBUF[1] == 0x7F && MEM_MIDI_RXBUF[2] == 0x7F &&
+     MEM_MIDI_RXBUF[3] == 0x04 && MEM_MIDI_RXBUF[4] == 0x05) ? (
+      swallowed_count += 1;
+    ) : (
+      midisend_buf(offset, MEM_MIDI_RXBUF, rx_len);
+    );
+  ) : rx_len >= 2 ? (
+    msg1 = MEM_MIDI_RXBUF[0];
+    msg2 = MEM_MIDI_RXBUF[1];
+    msg3 = rx_len >= 3 ? MEM_MIDI_RXBUF[2] : 0;
+    status = msg1 & 0xF0;
+    chan = msg1 & 0x0F;
+    pass_thru = 1;
+
+    // 1. Track CC0 (Bank MSB) and CC32 (Bank LSB) per channel (isolates Ch 1 from Layer Ch 2 / Split Ch 3 / Rhythm Ch 4)
+    status == 0xB0 ? (
+      msg2 == 0  ? MEM_CHAN_CC0[chan] = msg3;
+      msg2 == 32 ? MEM_CHAN_CC32[chan] = msg3;
+    );
+
+    // 2a. Casio Rhythm A..F detection via Channel 4 (0xB3/0xC3) + NRPN (CC 99=2, CC 98=1)
+    chan == 3 && status == 0xB0 ? (
+      msg2 == 99 ? ch4_cc99 = msg3;
+      (msg2 == 98 && ch4_cc99 == 2 && msg3 == 1) ? (
+        ch4_nrpn_time = ev_time;
+        correlate_ch4_rhythm(offset, ev_time, rhythm_win_samples);
+      );
+    );
+    (chan == 3 && status == 0xC0) ? (
+      ch4_msb = MEM_CHAN_CC0[3] < 0 ? 0 : MEM_CHAN_CC0[3];
+      ch4_lsb = MEM_CHAN_CC32[3] < 0 ? 0 : MEM_CHAN_CC32[3];
+      ch4_pc_sig = pack_midi_sig(ch4_msb, ch4_lsb, msg2);
+      ch4_pc_time = ev_time;
+      correlate_ch4_rhythm(offset, ev_time, rhythm_win_samples);
+    );
+
+    // 2b. Evaluate (MSB, LSB, PC) on Channel 1 Program Change (deferred briefly to cancel on Ch 4 Rhythm bursts)
+    (status == 0xC0 && chan == 0 && ev_time > ch1_suppress_until) ? (
+      ch1_msb = MEM_CHAN_CC0[0];
+      ch1_lsb = MEM_CHAN_CC32[0] < 0 ? 0 : MEM_CHAN_CC32[0];
+      btn_hit = match_casio_sig(ch1_msb, ch1_lsb, msg2);
+      btn_hit >= 0 ? (
+        ch1_pend_active ? (
+          queue_midi_event(offset, EVT_CASIO_BTN, ch1_pend_btn, ch1_pend_sig);
+        );
+        ch1_pend_active = 1;
+        ch1_pend_time = ev_time;
+        ch1_pend_btn = btn_hit;
+        ch1_pend_sig = pack_midi_sig(ch1_msb, ch1_lsb, msg2);
+      );
+    );
+
+    // 3. Casio burst & patch control swallow filter (all channels, plus all Ch 4 Rhythm CCs)
+    (status == 0xC0) ? (
+      pass_thru = 0;
+    ) : (status == 0xB0) ? (
+      (msg2 == 0 || msg2 == 32 || msg2 == 99 || msg2 == 98 ||
+       msg2 == 6 || msg2 == 38 || msg2 == 101 || msg2 == 100 ||
+       msg2 == 91 || msg2 == 93 || (chan == 3 && msg2 != 64)) ? (
+        pass_thru = 0;
+      );
+
+      // 4. Sustain Pedal (CC64) handling across Casio multi-channel burst (chan 1..4 / all)
+      msg2 == 64 ? (
+        p_pedal_mode == 0 ? (
+          pass_thru = 0;
+          msg3 >= 64 ? (
+            !pedal_down ? (
+              pedal_down = 1;
+              queue_midi_event(offset, EVT_PEDAL_DOWN, msg3, 0);
+            );
+          ) : (
+            pedal_down ? (
+              pedal_down = 0;
+              queue_midi_event(offset, EVT_PEDAL_UP, msg3, 0);
+            );
+          );
+        ) : (
+          pass_thru = 1;
+        );
+      );
+    );
+
+    // 5. MIDI Track Note Routing (Ch 10 / Ch 11) & Recording Capture (Ticket 05)
+    (status == 0x90 && msg3 > 0) ? (
+      sel_is_midi ? (
+        queue_midi_event(offset, EVT_MIDI_NOTE_ON, msg2, msg3);
+        msg1 = 0x90 | tr_midi_ch(selected_track); // Route live notes to track's MIDI channel (10 or 11)
+      ) : (chan == 9 || chan == 10) ? (
+        pass_thru = 0; // Do not trigger Ch 10/11 drum instruments when an Audio track is selected
+      );
+    ) : (status == 0x80 || (status == 0x90 && msg3 == 0)) ? (
+      sel_is_midi ? (
+        queue_midi_event(offset, EVT_MIDI_NOTE_OFF, msg2, 0);
+        msg1 = 0x80 | tr_midi_ch(selected_track);
+      ) : (chan == 9 || chan == 10) ? (
+        pass_thru = 0;
+      );
+    );
+
+    pass_thru ? (
+      midisend(offset, msg1, msg2, msg3);
+    ) : (
+      swallowed_count += 1;
+    );
+  );
+);
+
+@sample
+// 0. Execute deferred UI buffer commands safely on audio thread
+pending_ui_cmd > 0 ? (
+  pending_ui_cmd == CMD_UNDO ? (
+    apply_undo();
+  ) : pending_ui_cmd == CMD_CLEAR_ALL ? (
+    clear_all_tracks();
+  ) : pending_ui_cmd == CMD_CLEAR_PART ? (
+    clear_part(active_part);
+  ) : pending_ui_cmd >= CMD_SWITCH_PART_BASE && pending_ui_cmd < (CMD_SWITCH_PART_BASE + NUM_PARTS) ? (
+    request_part_switch(pending_ui_cmd - CMD_SWITCH_PART_BASE, 0);
+  ) : pending_ui_cmd >= CMD_CLEAR_TRACK_BASE && pending_ui_cmd < (CMD_CLEAR_TRACK_BASE + NUM_TRACKS) ? (
+    clear_track(pending_ui_cmd - CMD_CLEAR_TRACK_BASE);
+  );
+  pending_ui_cmd = 0;
+);
+
+// Flush deferred Channel 1 Tone PC once the Rhythm burst window has elapsed without a Ch 4 burst
+(ch1_pend_active && (abs_sample_pos - ch1_pend_time) >= rhythm_win_samples) ? (
+  ch1_pend_active = 0;
+  last_casio_msb = floor(ch1_pend_sig / 16384);
+  last_casio_lsb = floor(ch1_pend_sig / 128) % 128;
+  last_casio_pc = ch1_pend_sig % 128;
+  handle_casio_button(ch1_pend_btn, ch1_pend_sig);
+);
+
+// 1. Dispatch sample-accurate queued MIDI actions
+while (midi_q_cursor < midi_q_count && MEM_MIDI_QUEUE[midi_q_cursor * 4] <= block_sample_idx) (
+  q_ptr = MEM_MIDI_QUEUE + midi_q_cursor * 4;
+  q_evt = q_ptr[1];
+  q_arg = q_ptr[2];
+  q_ext = q_ptr[3];
+  q_evt == EVT_RHYTHM ? (
+    handle_rhythm(q_arg);
+  ) : q_evt == EVT_CASIO_BTN ? (
+    last_casio_msb = floor(q_ext / 16384);
+    last_casio_lsb = floor(q_ext / 128) % 128;
+    last_casio_pc = q_ext % 128;
+    handle_casio_button(q_arg, q_ext);
+  ) : q_evt == EVT_PEDAL_DOWN ? (
+    handle_pedal_down();
+  ) : q_evt == EVT_PEDAL_UP ? (
+    handle_pedal_up();
+  ) : (q_evt == EVT_MIDI_NOTE_ON || q_evt == EVT_MIDI_NOTE_OFF) ? (
+    rec_t = active_pedal_track >= 0 ? active_pedal_track : selected_track;
+    (rec_t >= 0 && rec_t < NUM_TRACKS && tr_get(rec_t, TR_IS_MIDI)) ? (
+      rec_st = tr_get(rec_t, TR_STATE);
+      (rec_st == STATE_REC || rec_st == STATE_OVERDUB || rec_st == STATE_REPLACE) ? (
+        q_evt == EVT_MIDI_NOTE_ON ? record_midi_note_on(rec_t, q_arg, q_ext) : record_midi_note_off(rec_t, q_arg);
+      );
+    );
+  );
+  midi_q_cursor += 1;
+);
+
+// 2. Check bar & quantization grid boundaries for Part switches and quantized start/stop
+(pending_part >= 0 && pending_part != active_part && p_rec_quantize == 0) ? (
+  execute_part_switch(pending_part);
+);
+
+bar_pos = pos_mod(part_pos, bar_samples);
+is_bar_boundary = (bar_pos == 0) || (bar_pos < prev_bar_pos);
+prev_bar_pos = bar_pos;
+
+grid_samples = get_grid_samples();
+grid_pos = pos_mod(part_pos, grid_samples);
+is_grid_boundary = (p_rec_quantize > 0) && ((grid_pos == 0) || (grid_pos < prev_grid_pos));
+prev_grid_pos = grid_pos;
+
+is_grid_boundary ? (
+  (pending_part >= 0 && pending_part != active_part) ? (
+    // ADR-0002: execute Part switch first, then transfer armed pedal recording onto Bar 1, Beat 1
+    execute_part_switch(pending_part);
+    bar_pos = 0;
+    is_bar_boundary = 1;
+  ) : (
+    t = 0;
+    loop(NUM_TRACKS,
+      st = tr_get(t, TR_STATE);
+      arm_act = tr_get(t, TR_ARM_ACTION);
+      st == STATE_REC_ARMED ? (
+        begin_track_rec(t);
+      ) : st == STATE_OVERDUB_ARMED ? (
+        begin_track_overdub(t);
+      ) : st == STATE_REPLACE_ARMED ? (
+        begin_track_replace(t);
+      ) : (st == STATE_REC && arm_act == ARM_STOP_REC) ? (
+        finish_track_rec(t);
+        active_pedal_track == t ? active_pedal_track = -1;
+      ) : (st == STATE_OVERDUB && arm_act == ARM_STOP_OVERDUB) ? (
+        tr_set(t, TR_ARM_ACTION, ARM_NONE);
+        tr_set(t, TR_STATE, STATE_PLAY);
+        tr_set(t, TR_TAIL_REM, tr_get(t, TR_IS_MIDI) ? 0 : lat_samples);
+      ) : (st == STATE_REPLACE && arm_act == ARM_STOP_REPLACE) ? (
+        finish_track_replace(t);
+      );
+      t += 1;
+    );
+  );
+);
+
+// 3. Snapshot inputs BEFORE writing spl0 / spl1 master mix
+bus_in_L = num_ch > 0 ? spl0 : 0;
+bus_in_R = num_ch > 1 ? spl1 : bus_in_L;
+
+loop_mix_L = 0;
+loop_mix_R = 0;
+
+// 4. Process all 12 tracks
+t = 0;
+loop(NUM_TRACKS,
+  st = tr_get(t, TR_STATE);
+  in_mode = tr_get(t, TR_INPUT_MODE);
+  in_mode == 0 ? (
+    in_L = bus_in_L;
+    in_R = bus_in_R;
+  ) : (
+    ch_l = t * 2;
+    ch_r = ch_l + 1;
+    in_L = ch_l < num_ch ? spl(ch_l) : 0;
+    in_R = ch_r < num_ch ? spl(ch_r) : in_L;
+  );
+
+  // Update 64-sample circular pre-roll while track is EMPTY or ARMED
+  (st == STATE_EMPTY || st == STATE_REC_ARMED) ? (
+    pre = tr_preroll_ptr(t);
+    pre_pos = tr_get(t, TR_PREROLL_POS);
+    pre[pre_pos * 2]     = in_L;
+    pre[pre_pos * 2 + 1] = in_R;
+    tr_set(t, TR_PREROLL_POS, (pre_pos + 1) & (PREROLL_LEN - 1));
+  );
+
+  L = tr_get(t, TR_LEN_SAMPLES);
+  buf = tr_buf_ptr(t);
+  tr_out_L = 0;
+  tr_out_R = 0;
+  is_midi = tr_get(t, TR_IS_MIDI);
+  target_on = tr_get(t, TR_ON);
+
+  L > 0 ? (
+    pos = pos_mod(part_pos, L);
+    wpos = (pos - lat_samples + L) % L;
+    tail_rem = tr_get(t, TR_TAIL_REM);
+
+    is_midi ? (
+      st == STATE_REC ? (
+        rec_cnt = tr_get(t, TR_REC_COUNT) + 1;
+        tr_set(t, TR_REC_COUNT, rec_cnt);
+        tr_set(t, TR_PEAK_METER, tr_get(t, TR_PEAK_METER) * 0.999);
+        rec_cnt >= L ? (
+          finish_track_rec(t);
+          active_pedal_track == t ? active_pedal_track = -1;
+        );
+      ) : (st == STATE_PLAY || st == STATE_OVERDUB || st == STATE_OVERDUB_ARMED || st == STATE_REPLACE_ARMED) ? (
+        target_on ? (
+          mcnt = tr_get(t, TR_MIDI_COUNT);
+          p_midi = tr_midi_ptr(t);
+          m_ch = tr_midi_ch(t);
+          mi = 0;
+          loop(mcnt,
+            m_start = p_midi[0];
+            m_dur   = p_midi[1];
+            m_pitch = p_midi[2];
+            m_vel   = p_midi[3];
+            m_end   = (m_start + m_dur) % L;
+            pos == m_end && MEM_MIDI_ACTIVE_NOTES[t * 128 + m_pitch] ? (
+              midisend(block_sample_idx, 0x80 | m_ch, m_pitch, 0);
+              MEM_MIDI_ACTIVE_NOTES[t * 128 + m_pitch] = 0;
+            );
+            pos == m_start ? (
+              MEM_MIDI_ACTIVE_NOTES[t * 128 + m_pitch] ? (
+                midisend(block_sample_idx, 0x80 | m_ch, m_pitch, 0);
+              );
+              midisend(block_sample_idx, 0x90 | m_ch, m_pitch, max(1, min(127, floor(m_vel * tr_get(t, TR_VOL)))));
+              MEM_MIDI_ACTIVE_NOTES[t * 128 + m_pitch] = 1;
+              tr_set(t, TR_PEAK_METER, max(tr_get(t, TR_PEAK_METER), m_vel / 127.0));
+            );
+            p_midi += 4;
+            mi += 1;
+          );
+        ) : (
+          flush_midi_track_notes(t, block_sample_idx);
+        );
+      );
+    ) : (
+      st == STATE_REC ? (
+        rec_cnt = tr_get(t, TR_REC_COUNT);
+        // Only write after latency pre-delay so incoming audio aligns with beat position
+        rec_cnt >= lat_samples ? (
+          buf[wpos * 2]     = in_L;
+          buf[wpos * 2 + 1] = in_R;
+          tr_set(t, TR_REC_VALID_LEN, tr_get(t, TR_REC_VALID_LEN) + 1);
+          update_peak_bin(t, wpos, L, in_L, in_R);
+        );
+        rec_cnt += 1;
+        tr_set(t, TR_REC_COUNT, rec_cnt);
+        tr_set(t, TR_PEAK_METER, max(tr_get(t, TR_PEAK_METER) * 0.999, max(abs(in_L), abs(in_R))));
+
+        // Strict auto-cut at exact loop_len_samples
+        rec_cnt >= L ? (
+          finish_track_rec(t);
+          active_pedal_track == t ? active_pedal_track = -1;
+        );
+      ) : st == STATE_REPLACE ? (
+        // Replace mode: overwrite pass-by-pass continuously until pedal release (no mixing, no auto-cut)
+        od_env = min(1.0, tr_get(t, TR_OVERDUB_ENV) + (1.0 / 64.0));
+        tr_set(t, TR_OVERDUB_ENV, od_env);
+        rec_start = tr_get(t, TR_REC_START);
+        valid_len = tr_get(t, TR_REC_VALID_LEN);
+        rel_w = (wpos - rec_start + L) % L;
+        old_w_L = rel_w < valid_len ? buf[wpos * 2]     : 0;
+        old_w_R = rel_w < valid_len ? buf[wpos * 2 + 1] : 0;
+        new_w_L = old_w_L * (1.0 - od_env) + in_L * od_env;
+        new_w_R = old_w_R * (1.0 - od_env) + in_R * od_env;
+        buf[wpos * 2]     = new_w_L;
+        buf[wpos * 2 + 1] = new_w_R;
+        rel_w >= valid_len ? tr_set(t, TR_REC_VALID_LEN, max(valid_len, rel_w + 1));
+        bin = max(0, min(PEAK_BINS - 1, floor((wpos * PEAK_BINS) / L)));
+        p_pk = tr_peaks_ptr(t) + bin * 2;
+        tr_get(t, TR_REC_COUNT) == 0 || ((wpos * PEAK_BINS) % L) < PEAK_BINS ? (
+          p_pk[0] = abs(new_w_L);
+          p_pk[1] = abs(new_w_R);
+        ) : (
+          p_pk[0] = max(p_pk[0], abs(new_w_L));
+          p_pk[1] = max(p_pk[1], abs(new_w_R));
+        );
+        tr_set(t, TR_REC_COUNT, tr_get(t, TR_REC_COUNT) + 1);
+        tr_set(t, TR_PEAK_METER, max(tr_get(t, TR_PEAK_METER) * 0.999, max(abs(in_L), abs(in_R))));
+      ) : (st == STATE_PLAY || st == STATE_OVERDUB || st == STATE_OVERDUB_ARMED || st == STATE_REPLACE_ARMED) ? (
+        // Read playback sample if within valid recorded span
+        rec_start = tr_get(t, TR_REC_START);
+        valid_len = tr_get(t, TR_REC_VALID_LEN);
+        rel_pos = (pos - rec_start + L) % L;
+        rel_pos < valid_len ? (
+          tr_out_L = buf[pos * 2];
+          tr_out_R = buf[pos * 2 + 1];
+        );
+
+        // Handle overdub or post-rec latency tail capture
+        st == STATE_OVERDUB ? (
+          od_env = min(1.0, tr_get(t, TR_OVERDUB_ENV) + (1.0 / 64.0));
+          tr_set(t, TR_OVERDUB_ENV, od_env);
+
+          rel_w = (wpos - rec_start + L) % L;
+          old_w_L = rel_w < valid_len ? buf[wpos * 2]     : 0;
+          old_w_R = rel_w < valid_len ? buf[wpos * 2 + 1] : 0;
+          new_w_L = old_w_L * overdub_fb + in_L * od_env;
+          new_w_R = old_w_R * overdub_fb + in_R * od_env;
+          buf[wpos * 2]     = new_w_L;
+          buf[wpos * 2 + 1] = new_w_R;
+          rel_w >= valid_len ? tr_set(t, TR_REC_VALID_LEN, max(valid_len, rel_w + 1));
+          update_peak_bin(t, wpos, L, new_w_L, new_w_R);
+        ) : tail_rem > 0 ? (
+          rel_w = (wpos - rec_start + L) % L;
+          old_w_L = rel_w < valid_len ? buf[wpos * 2]     : 0;
+          old_w_R = rel_w < valid_len ? buf[wpos * 2 + 1] : 0;
+          rec_stop_cnt = tr_get(t, TR_REC_COUNT);
+          rec_stop_cnt > 0 && valid_len < L ? (
+            // Post-REC tail capture (only write frames belonging to the recorded span)
+            rel_w < rec_stop_cnt ? (
+              buf[wpos * 2]     = in_L;
+              buf[wpos * 2 + 1] = in_R;
+              tr_set(t, TR_REC_VALID_LEN, valid_len + 1);
+              update_peak_bin(t, wpos, L, in_L, in_R);
+            );
+          ) : (
+            // Post-OVERDUB / Post-REPLACE tail capture
+            new_w_L = old_w_L * overdub_fb + in_L;
+            new_w_R = old_w_R * overdub_fb + in_R;
+            buf[wpos * 2]     = new_w_L;
+            buf[wpos * 2 + 1] = new_w_R;
+            update_peak_bin(t, wpos, L, new_w_L, new_w_R);
+          );
+          tail_rem -= 1;
+          tr_set(t, TR_TAIL_REM, tail_rem);
+          tail_rem == 0 ? (
+            tr_get(t, TR_REC_COUNT) > 0 ? (
+              apply_loop_crossfade(t);
+              tr_set(t, TR_REC_COUNT, 0);
+            );
+          );
+        );
+      );
+    );
+  );
+
+  // 5 ms click-free mute/unmute ramp
+  m_env = tr_get(t, TR_MUTE_ENV);
+  m_env < target_on ? (
+    m_env = min(1.0, m_env + mute_ramp_step);
+  ) : m_env > target_on ? (
+    m_env = max(0.0, m_env - mute_ramp_step);
+  );
+  tr_set(t, TR_MUTE_ENV, m_env);
+
+  vol = tr_get(t, TR_VOL);
+  gain = m_env * vol;
+  tr_out_L *= gain;
+  tr_out_R *= gain;
+
+  st != STATE_REC ? (
+    tr_set(t, TR_PEAK_METER, max(tr_get(t, TR_PEAK_METER) * 0.999, max(abs(tr_out_L), abs(tr_out_R))));
+  );
+
+  loop_mix_L += tr_out_L;
+  loop_mix_R += tr_out_R;
+  t += 1;
+);
+
+// Part-switch de-click crossfade (256-sample ramp on loop bus only; dry thru stays untouched)
+last_loop_L = loop_mix_L;
+last_loop_R = loop_mix_R;
+part_xf < PART_XFADE_SAMPLES ? (
+  xf_a = (part_xf + 1) / (PART_XFADE_SAMPLES + 1);
+  loop_mix_L = part_xf_hold_L * (1.0 - xf_a) + loop_mix_L * xf_a;
+  loop_mix_R = part_xf_hold_R * (1.0 - xf_a) + loop_mix_R * xf_a;
+  part_xf += 1;
+);
+mix_L = (p_dry_thru ? bus_in_L : 0) + loop_mix_L;
+mix_R = (p_dry_thru ? bus_in_R : 0) + loop_mix_R;
+
+// 5. Write Master Out 1/2 + independent Built-in Metronome (Ticket 02)
+beat_pos = pos_mod(bar_pos, beat_samples);
+is_beat_boundary = (beat_pos == 0) || (beat_pos < prev_beat_pos);
+prev_beat_pos = beat_pos;
+
+is_beat_boundary && p_metronome_on ? (
+  cur_beat_idx = floor(bar_pos / beat_samples);
+  metro_freq = (cur_beat_idx == 0 || is_bar_boundary) ? 1320.0 : 880.0;
+  metro_amp = (cur_beat_idx == 0 || is_bar_boundary) ? 0.65 : 0.42;
+  metro_env = 1.0;
+  metro_phase = 0.0;
+  metro_decay = exp(-1.0 / (0.018 * srate));
+);
+
+metro_sig = 0.0;
+metro_env > 0.0005 ? (
+  metro_sig = sin(metro_phase) * metro_env * metro_amp;
+  metro_phase += 2.0 * $pi * metro_freq / srate;
+  metro_env *= metro_decay;
+  p_metronome_on ? (
+    metro_sig *= min(1.0, max(0.0, p_metronome_vol));
+  ) : (
+    metro_sig = 0.0;
+  );
+);
+
+spl0 = mix_L * master_vol + metro_sig;
+spl1 = mix_R * master_vol + metro_sig;
+
+// 6. Advance clocks
+master_sample_pos += 1;
+part_pos += 1;
+abs_sample_pos += 1;
+block_sample_idx += 1;
+
+@gfx 980 712
+// --- Stage 2: Flicker-Free & Thread-Safe DAW Multitrack UI ---
+// IMPORTANT: All @gfx variables use ui_* prefix so GUI thread NEVER races with @block/@sample globals (e.g. t, st, vol).
+gfx_clear = -1;
+(gfx_w > 0 && gfx_h > 0 && (gfx_w != ui_buf_w || gfx_h != ui_buf_h)) ? (
+  ui_buf_w = gfx_w;
+  ui_buf_h = gfx_h;
+  gfx_setimgdim(0, ui_buf_w, ui_buf_h);
+);
+gfx_dest = 0;
+
+part_slider_sync ? (
+  part_slider_sync = 0;
+  slider_automate(p_int_bpm);
+  slider_automate(p_int_ts_num);
+  slider_automate(p_int_ts_den);
+);
+
+!ui_fonts_ready ? (
+  ui_fonts_ready = 1;
+  gfx_setfont(1, "Segoe UI", 13, 'b');
+  gfx_setfont(2, "Consolas", 12, 'b');
+  gfx_setfont(3, "Segoe UI", 11, 0);
+  gfx_setfont(4, "Segoe UI", 11, 'b');
+  gfx_setfont(5, "Segoe UI", 10, 'b');
+  gfx_setfont(6, "Consolas", 10, 'b');
+  gfx_setfont(7, "Segoe UI", 12, 'b');
+  gfx_setfont(8, "Segoe UI", 9, 'b');
+);
+
+function set_rgb(r, g, b, a) (
+  gfx_r = r; gfx_g = g; gfx_b = b; gfx_a = a;
+);
+
+function hit_rect(x, y, w, h) (
+  mouse_x >= x && mouse_x <= x + w && mouse_y >= y && mouse_y <= y + h;
+);
+
+function draw_pill(x, y, w, h, label, bg_r, bg_g, bg_b, brd_r, brd_g, brd_b, txt_r, txt_g, txt_b) local(tw, th) (
+  set_rgb(bg_r, bg_g, bg_b, 1);
+  gfx_rect(x, y, w, h, 1);
+  set_rgb(brd_r, brd_g, brd_b, 1);
+  gfx_rect(x, y, w, h, 0);
+  set_rgb(txt_r, txt_g, txt_b, 1);
+  gfx_measurestr(label, tw, th);
+  gfx_x = x + (w - tw) * 0.5;
+  gfx_y = y + (h - th) * 0.5;
+  gfx_drawstr(label);
+);
+
+function draw_slider_box(x, y, w, h, norm_val, fill_r, fill_g, fill_b, label, mark_norm) local(tw, th, mx) (
+  set_rgb(0.10, 0.12, 0.16, 1);
+  gfx_rect(x, y, w, h, 1);
+  norm_val > 0 ? (
+    set_rgb(fill_r, fill_g, fill_b, 0.65);
+    gfx_rect(x + 1, y + 1, max(1, (w - 2) * min(1.0, max(0.0, norm_val))), h - 2, 1);
+  );
+  mark_norm > 0 && mark_norm < 1 ? (
+    mx = x + floor(w * mark_norm);
+    set_rgb(0.75, 0.80, 0.88, 0.35);
+    gfx_line(mx, y + 2, mx, y + h - 3);
+  );
+  set_rgb(0.28, 0.32, 0.39, 1);
+  gfx_rect(x, y, w, h, 0);
+  set_rgb(0.93, 0.95, 0.98, 1);
+  gfx_measurestr(label, tw, th);
+  gfx_x = x + 6;
+  gfx_y = y + (h - th) * 0.5;
+  gfx_drawstr(label);
+);
+
+function get_palette_rgb(idx) (
+  idx == 0 ? (ui_pal_r = 0.18; ui_pal_g = 0.84; ui_pal_b = 0.58;) : // Emerald
+  idx == 1 ? (ui_pal_r = 0.20; ui_pal_g = 0.82; ui_pal_b = 0.96;) : // Cyan
+  idx == 2 ? (ui_pal_r = 0.96; ui_pal_g = 0.42; ui_pal_b = 0.38;) : // Coral
+  idx == 3 ? (ui_pal_r = 0.96; ui_pal_g = 0.78; ui_pal_b = 0.22;) : // Gold
+  idx == 4 ? (ui_pal_r = 0.68; ui_pal_g = 0.44; ui_pal_b = 0.96;) : // Violet
+  idx == 5 ? (ui_pal_r = 0.96; ui_pal_g = 0.40; ui_pal_b = 0.72;) : // Pink
+  idx == 6 ? (ui_pal_r = 0.58; ui_pal_g = 0.90; ui_pal_b = 0.24;) : // Lime
+             (ui_pal_r = 0.36; ui_pal_g = 0.60; ui_pal_b = 0.98;);  // Sky
+);
+
+function commit_track_name_edit() (
+  ui_edit_track >= 0 && ui_edit_track < NUM_TRACKS ? (
+    strlen(#ui_edit_buf) > 0 ? (
+      strcpy(100 + ui_edit_track, #ui_edit_buf);
+    ) : (
+      sprintf(100 + ui_edit_track, "Track %02d", ui_edit_track + 1);
+    );
+    ui_edit_track = -1;
+  );
+);
+
+// Handle keyboard input (inline track rename takes priority over Learn Esc)
+while ((ui_kch = gfx_getchar()) > 0) (
+  ui_edit_track >= 0 ? (
+    ui_kch == 13 ? (
+      commit_track_name_edit();
+    ) : ui_kch == 27 ? (
+      ui_edit_track = -1;
+    ) : ui_kch == 8 ? (
+      ui_klen = strlen(#ui_edit_buf);
+      ui_klen > 0 ? str_setlen(#ui_edit_buf, ui_klen - 1);
+    ) : (ui_kch >= 32 && ui_kch <= 126) ? (
+      strlen(#ui_edit_buf) < 14 ? (
+        sprintf(#ui_kchar, "%c", ui_kch);
+        strcat(#ui_edit_buf, #ui_kchar);
+      );
+    );
+  ) : (
+    ui_kch == 27 ? (
+      learn_track = -1;
+      learn_part = -1;
+    );
+  );
+);
+
+ui_click = (mouse_cap & 1) && !(ui_prev_mouse_cap & 1);
+ui_rclick = (mouse_cap & 2) && !(ui_prev_mouse_cap & 2);
+ui_rclick_consumed = 0;
+!(mouse_cap & 1) ? ui_drag_id = 0;
+
+ui_now_t = time_precise();
+ui_dbl_click = 0;
+ui_click ? (
+  (ui_now_t - ui_last_click_t) < 0.32 && abs(mouse_x - ui_last_click_x) < 8 && abs(mouse_y - ui_last_click_y) < 8 ? (
+    ui_dbl_click = 1;
+  );
+  ui_last_click_t = ui_now_t;
+  ui_last_click_x = mouse_x;
+  ui_last_click_y = mouse_y;
+);
+ui_rclick && ui_edit_track >= 0 ? ui_edit_track = -1;
+
+// Snapshot clock once per frame for consistent alignment across ruler and all 12 rows
+ui_pos_snap = part_pos;
+ui_bar_snap = max(1, bar_samples);
+ui_pulse = 0.55 + 0.45 * sin(ui_now_t * 8.0);
+ui_p_bars = part_bars(active_part);
+
+// Window Background
+set_rgb(0.07, 0.08, 0.11, 1);
+gfx_rect(0, 0, gfx_w, gfx_h, 1);
+
+// ============================================================================
+// TOP TRANSPORT & GLOBAL CONTROL BAR
+// ============================================================================
+ui_hdr_x = 8; ui_hdr_y = 8; ui_hdr_w = gfx_w - 16; ui_hdr_h = 88;
+set_rgb(0.11, 0.13, 0.17, 1);
+gfx_rect(ui_hdr_x, ui_hdr_y, ui_hdr_w, ui_hdr_h, 1);
+set_rgb(0.22, 0.25, 0.32, 1);
+gfx_rect(ui_hdr_x, ui_hdr_y, ui_hdr_w, ui_hdr_h, 0);
+
+// Musical clock calculations
+ui_tempo = get_eff_tempo();
+ui_ts = get_eff_ts_num();
+ui_den = get_eff_ts_den();
+ui_cur_bar = floor(ui_pos_snap / ui_bar_snap) + 1;
+ui_beat_float = (pos_mod(ui_pos_snap, ui_bar_snap) / ui_bar_snap) * ui_ts;
+ui_cur_beat = floor(ui_beat_float) + 1;
+ui_beat_frac = ui_beat_float - floor(ui_beat_float);
+
+// Beat pulse LED
+ui_led_alpha = max(0.15, 1.0 - ui_beat_frac * 2.5);
+ui_cur_beat == 1 ? set_rgb(0.98, 0.68, 0.18, ui_led_alpha) : set_rgb(0.22, 0.82, 0.98, ui_led_alpha);
+gfx_circle(22, 24, 6, 1, 1);
+set_rgb(0.35, 0.40, 0.48, 1);
+gfx_circle(22, 24, 6, 0, 1);
+
+// Title & Transport Info
+gfx_setfont(1);
+set_rgb(0.92, 0.95, 0.99, 1);
+gfx_x = 32; gfx_y = 16;
+gfx_drawstr("CTK-6000 LOOPER");
+
+gfx_setfont(2);
+btn_to_str(active_part, #ap_lbl);
+pending_part >= 0 && pending_part != active_part ? (
+  btn_to_str(pending_part, #pp_lbl);
+  sprintf(#clk_str, "[%s->%s] %.1f %d/%d %02d.%d", #ap_lbl, #pp_lbl, ui_tempo, ui_ts, ui_den, ui_cur_bar, ui_cur_beat);
+) : (
+  sprintf(#clk_str, "[%s] %.1f BPM %d/%d %02d.%d", #ap_lbl, ui_tempo, ui_ts, ui_den, ui_cur_bar, ui_cur_beat);
+);
+set_rgb(0.32, 0.86, 0.98, 1);
+gfx_x = 152; gfx_y = 17;
+gfx_drawstr(#clk_str);
+
+// Row 2 Left: Learn banner or MIDI / Routing summary
+gfx_setfont(3);
+ui_edit_track >= 0 ? (
+  sprintf(#learn_msg, "RENAME [Tr %02d]: Type name, Enter to save, Esc to cancel", ui_edit_track + 1);
+  set_rgb(0.36, 0.88, 0.98, 1);
+  gfx_x = 16; gfx_y = 44;
+  gfx_drawstr(#learn_msg);
+) : learn_part >= 0 ? (
+  btn_to_str(learn_part, #lp_lbl);
+  sprintf(#learn_msg, "RHYTHM LEARN [Part %s]: Press Rhythm A-F on Casio (Esc/RClick cancel)", #lp_lbl);
+  set_rgb(0.98, 0.72, 0.22, 1);
+  gfx_x = 16; gfx_y = 44;
+  gfx_drawstr(#learn_msg);
+) : learn_track >= 0 ? (
+  sprintf(#learn_msg, "LEARN [Tr %02d]: Press A-L on Casio (Esc/RClick cancel)", learn_track + 1);
+  set_rgb(0.98, 0.72, 0.22, 1);
+  gfx_x = 16; gfx_y = 44;
+  gfx_drawstr(#learn_msg);
+) : (
+  last_casio_btn >= 0 ? (
+    btn_to_str(last_casio_btn, #bname);
+    sprintf(#midi_str, "Casio [%s] | Pedal: %s | %dch | Sw:%d",
+      #bname, pedal_down ? "DOWN" : "UP", num_ch, swallowed_count);
+  ) : (
+    sprintf(#midi_str, "Casio: Ready | Pedal: %s | %dch | Sw:%d",
+      pedal_down ? "DOWN" : "UP", num_ch, swallowed_count);
+  );
+  set_rgb(0.68, 0.74, 0.84, 1);
+  gfx_x = 16; gfx_y = 44;
+  gfx_drawstr(#midi_str);
+);
+
+// Row 3 Left: Clock Mode, Internal BPM / Measure, Metronome
+ui_lx = 16; ui_by1 = 13; ui_by2 = 39; ui_by3 = 66;
+gfx_setfont(4);
+p_clock_mode == 0 ? (
+  draw_pill(ui_lx, ui_by3, 82, 22, "Clock: DAW", 0.16, 0.36, 0.54, 0.28, 0.58, 0.82, 1, 1, 1);
+) : (
+  draw_pill(ui_lx, ui_by3, 82, 22, "Clock: INT", 0.52, 0.34, 0.14, 0.86, 0.58, 0.22, 1, 1, 1);
+);
+ui_click && hit_rect(ui_lx, ui_by3, 82, 22) ? (
+  p_clock_mode = 1 - p_clock_mode;
+  prev_clock_mode = p_clock_mode;
+  slider_automate(p_clock_mode);
+  p_clock_mode == 1 ? (
+    apply_part_tempo(active_part);
+    part_slider_sync = 0;
+    slider_automate(p_int_bpm);
+    slider_automate(p_int_ts_num);
+    slider_automate(p_int_ts_den);
+  );
+);
+ui_lx += 88;
+
+p_clock_mode == 1 ? (
+  // Internal BPM drag/dblclick box (updates active Part's stored BPM)
+  sprintf(#bpm_lbl, "BPM: %.1f", p_int_bpm);
+  draw_slider_box(ui_lx, ui_by3, 94, 22, (p_int_bpm - 20.0) / 280.0, 0.82, 0.52, 0.18, #bpm_lbl, 0);
+  hit_rect(ui_lx, ui_by3, 94, 22) ? (
+    ui_dbl_click ? (
+      p_int_bpm = 120.0;
+      ui_drag_id = 0;
+      pm_set(active_part, PM_BPM, p_int_bpm);
+      pm_set(active_part, PM_EDITED, 1);
+      slider_automate(p_int_bpm);
+    ) : ui_click ? (
+      ui_drag_id = 103;
+    );
+  );
+  ui_drag_id == 103 ? (
+    p_int_bpm = floor(min(300.0, max(20.0, 20.0 + ((mouse_x - ui_lx) / 94) * 280.0)) * 2 + 0.5) * 0.5;
+    pm_set(active_part, PM_BPM, p_int_bpm);
+    pm_set(active_part, PM_EDITED, 1);
+    slider_automate(p_int_bpm);
+  );
+  ui_lx += 100;
+
+  // Measure Numerator (- / val / +)
+  draw_pill(ui_lx, ui_by3, 18, 22, "-", 0.16, 0.19, 0.25, 0.30, 0.35, 0.42, 0.9, 0.95, 1);
+  ui_click && hit_rect(ui_lx, ui_by3, 18, 22) ? (
+    p_int_ts_num = max(1, p_int_ts_num - 1);
+    pm_set(active_part, PM_TS_NUM, p_int_ts_num);
+    pm_set(active_part, PM_EDITED, 1);
+    slider_automate(p_int_ts_num);
+  );
+  sprintf(#tsn_lbl, "%d", floor(p_int_ts_num + 0.5));
+  draw_pill(ui_lx + 19, ui_by3, 24, 22, #tsn_lbl, 0.12, 0.14, 0.18, 0.25, 0.29, 0.36, 0.95, 0.98, 1);
+  draw_pill(ui_lx + 44, ui_by3, 18, 22, "+", 0.16, 0.19, 0.25, 0.30, 0.35, 0.42, 0.9, 0.95, 1);
+  ui_click && hit_rect(ui_lx + 44, ui_by3, 18, 22) ? (
+    p_int_ts_num = min(16, p_int_ts_num + 1);
+    pm_set(active_part, PM_TS_NUM, p_int_ts_num);
+    pm_set(active_part, PM_EDITED, 1);
+    slider_automate(p_int_ts_num);
+  );
+  // Measure Denominator (click cycles 2, 4, 8, 16)
+  sprintf(#tsd_lbl, "/%d", get_int_ts_den());
+  draw_pill(ui_lx + 64, ui_by3, 28, 22, #tsd_lbl, 0.18, 0.24, 0.32, 0.30, 0.40, 0.54, 0.95, 0.98, 1);
+  ui_click && hit_rect(ui_lx + 64, ui_by3, 28, 22) ? (
+    p_int_ts_den = (p_int_ts_den + 1) % 4;
+    pm_set(active_part, PM_TS_DEN, p_int_ts_den);
+    pm_set(active_part, PM_EDITED, 1);
+    slider_automate(p_int_ts_den);
+  );
+  ui_lx += 98;
+);
+
+// Auto-Arm Source Tracks Toggle
+p_auto_arm ? (
+  draw_pill(ui_lx, ui_by3, 86, 22, "AutoArm: ON", 0.18, 0.50, 0.38, 0.30, 0.78, 0.58, 1, 1, 1);
+) : (
+  draw_pill(ui_lx, ui_by3, 86, 22, "AutoArm: OFF", 0.16, 0.18, 0.23, 0.28, 0.32, 0.38, 0.68, 0.72, 0.78);
+);
+ui_click && hit_rect(ui_lx, ui_by3, 86, 22) ? (
+  p_auto_arm = 1 - p_auto_arm;
+  slider_automate(p_auto_arm);
+);
+
+// Right-aligned Global Buttons & Sliders
+ui_ctrl_x = max(340, gfx_w - 604);
+ui_bx = ui_ctrl_x;
+gfx_setfont(4);
+
+// Pedal Mode Toggle
+p_pedal_mode == 0 ? (
+  draw_pill(ui_bx, ui_by1, 98, 22, "Pedal: LOOPER", 0.14, 0.44, 0.64, 0.28, 0.68, 0.90, 1, 1, 1);
+) : (
+  draw_pill(ui_bx, ui_by1, 98, 22, "Pedal: SUSTAIN", 0.62, 0.40, 0.12, 0.88, 0.62, 0.24, 1, 1, 1);
+);
+ui_click && hit_rect(ui_bx, ui_by1, 98, 22) ? (
+  p_pedal_mode = 1 - p_pedal_mode;
+  slider_automate(p_pedal_mode);
+);
+ui_bx += 103;
+
+// Global Quantization Granularity (Immediate | Bar | 1/2 Bar | Beat | 1/2 Beat)
+p_rec_quantize == 0 ? strcpy(#q_lbl, "Grid: IMMED") :
+p_rec_quantize == 1 ? strcpy(#q_lbl, "Grid: BAR") :
+p_rec_quantize == 2 ? strcpy(#q_lbl, "Grid: 1/2 BAR") :
+p_rec_quantize == 3 ? strcpy(#q_lbl, "Grid: BEAT") :
+                      strcpy(#q_lbl, "Grid: 1/2 BT");
+p_rec_quantize == 0 ? (
+  draw_pill(ui_bx, ui_by1, 96, 22, #q_lbl, 0.48, 0.34, 0.16, 0.74, 0.54, 0.26, 1, 1, 1);
+) : (
+  draw_pill(ui_bx, ui_by1, 96, 22, #q_lbl, 0.15, 0.45, 0.36, 0.25, 0.70, 0.54, 1, 1, 1);
+);
+ui_click && hit_rect(ui_bx, ui_by1, 96, 22) ? (
+  p_rec_quantize = (p_rec_quantize + 1) % 5;
+  slider_automate(p_rec_quantize);
+);
+ui_bx += 101;
+
+// Layer Mode Toggle: OVERDUB vs REPLACE (Ticket 04)
+p_replace_mode == 0 ? (
+  draw_pill(ui_bx, ui_by1, 102, 22, "Mode: OVERDUB", 0.48, 0.20, 0.62, 0.74, 0.36, 0.90, 1, 1, 1);
+) : (
+  draw_pill(ui_bx, ui_by1, 102, 22, "Mode: REPLACE", 0.16, 0.42, 0.76, 0.30, 0.64, 0.98, 1, 1, 1);
+);
+ui_click && hit_rect(ui_bx, ui_by1, 102, 22) ? (
+  p_replace_mode = 1 - p_replace_mode;
+  slider_automate(p_replace_mode);
+);
+ui_bx += 107;
+
+// Input Monitor Thru
+p_dry_thru ? (
+  draw_pill(ui_bx, ui_by1, 72, 22, "Thru: ON", 0.18, 0.46, 0.56, 0.30, 0.72, 0.84, 1, 1, 1);
+) : (
+  draw_pill(ui_bx, ui_by1, 72, 22, "Thru: OFF", 0.16, 0.18, 0.23, 0.28, 0.32, 0.38, 0.68, 0.72, 0.78);
+);
+ui_click && hit_rect(ui_bx, ui_by1, 72, 22) ? (
+  p_dry_thru = 1 - p_dry_thru;
+  slider_automate(p_dry_thru);
+);
+ui_bx += 77;
+
+// UNDO Button (dispatched safely on audio thread)
+(undo_valid && undo_part == active_part) ? (
+  draw_pill(ui_bx, ui_by1, 205, 22, "UNDO LAYER", 0.66, 0.42, 0.12, 0.94, 0.64, 0.22, 1, 1, 1);
+  ui_click && hit_rect(ui_bx, ui_by1, 205, 22) ? pending_ui_cmd = CMD_UNDO;
+) : (
+  draw_pill(ui_bx, ui_by1, 205, 22, "UNDO LAYER", 0.15, 0.17, 0.21, 0.25, 0.28, 0.33, 0.42, 0.46, 0.52);
+);
+
+// Global Row 2 Right: Metronome Toggle + Metronome Volume + Sliders
+gfx_setfont(3);
+ui_bx = ui_ctrl_x;
+
+// Metronome ON/OFF (Ticket 02)
+p_metronome_on ? (
+  draw_pill(ui_bx, ui_by2, 82, 22, "Click: ON", 0.16, 0.52, 0.44, 0.28, 0.80, 0.66, 1, 1, 1);
+) : (
+  draw_pill(ui_bx, ui_by2, 82, 22, "Click: OFF", 0.16, 0.18, 0.23, 0.28, 0.32, 0.38, 0.68, 0.72, 0.78);
+);
+ui_click && hit_rect(ui_bx, ui_by2, 82, 22) ? (
+  p_metronome_on = 1 - p_metronome_on;
+  slider_automate(p_metronome_on);
+);
+ui_bx += 88;
+
+// Metronome Volume (Ticket 02)
+sprintf(#mclk_str, "Click Vol: %d%%", floor(p_metronome_vol * 100 + 0.5));
+draw_slider_box(ui_bx, ui_by2, 128, 22, p_metronome_vol, 0.20, 0.74, 0.60, #mclk_str, 0.7);
+hit_rect(ui_bx, ui_by2, 128, 22) ? (
+  ui_dbl_click ? (
+    p_metronome_vol = 0.7;
+    ui_drag_id = 0;
+    slider_automate(p_metronome_vol);
+  ) : ui_click ? (
+    ui_drag_id = 104;
+  );
+);
+ui_drag_id == 104 ? (
+  p_metronome_vol = min(1.0, max(0.0, (mouse_x - ui_bx) / 128));
+  slider_automate(p_metronome_vol);
+);
+ui_bx += 134;
+
+// Latency Comp (ms)
+sprintf(#lat_str, "Latency: %.1f ms", p_latency_ms);
+draw_slider_box(ui_bx, ui_by2, 130, 22, p_latency_ms / 100.0, 0.22, 0.56, 0.82, #lat_str, 0);
+hit_rect(ui_bx, ui_by2, 130, 22) ? (
+  ui_dbl_click ? (
+    p_latency_ms = 0.0;
+    ui_drag_id = 0;
+    slider_automate(p_latency_ms);
+  ) : ui_click ? (
+    ui_drag_id = 100;
+  );
+);
+ui_drag_id == 100 ? (
+  p_latency_ms = floor(min(100.0, max(0.0, ((mouse_x - ui_bx) / 130) * 100.0)) * 2 + 0.5) * 0.5;
+  slider_automate(p_latency_ms);
+);
+ui_bx += 136;
+
+// Overdub Feedback
+sprintf(#fb_str, "OD FB: %d%%", floor(p_overdub_fb * 100 + 0.5));
+draw_slider_box(ui_bx, ui_by2, 110, 22, p_overdub_fb, 0.74, 0.34, 0.86, #fb_str, 0);
+hit_rect(ui_bx, ui_by2, 110, 22) ? (
+  ui_dbl_click ? (
+    p_overdub_fb = 1.0;
+    ui_drag_id = 0;
+    slider_automate(p_overdub_fb);
+  ) : ui_click ? (
+    ui_drag_id = 101;
+  );
+);
+ui_drag_id == 101 ? (
+  p_overdub_fb = min(1.0, max(0.0, (mouse_x - ui_bx) / 110));
+  slider_automate(p_overdub_fb);
+);
+ui_bx += 116;
+
+// Master Volume
+sprintf(#mvol_str, "Master: %d%%", floor(p_master_vol * 100 + 0.5));
+draw_slider_box(ui_bx, ui_by2, 122, 22, p_master_vol / 2.0, 0.18, 0.72, 0.46, #mvol_str, 0.5);
+hit_rect(ui_bx, ui_by2, 122, 22) ? (
+  ui_dbl_click ? (
+    p_master_vol = 1.0;
+    ui_drag_id = 0;
+    slider_automate(p_master_vol);
+  ) : ui_click ? (
+    ui_drag_id = 102;
+  );
+);
+ui_drag_id == 102 ? (
+  p_master_vol = min(2.0, max(0.0, ((mouse_x - ui_bx) / 122) * 2.0));
+  slider_automate(p_master_vol);
+);
+
+// ============================================================================
+// SONG PARTS BAR (A-F, Master Bar Count 1-32, Pool Meter, Clear Part / All)
+// ============================================================================
+ui_pbar_y = 100; ui_pbar_h = 28;
+set_rgb(0.10, 0.12, 0.16, 1);
+gfx_rect(8, ui_pbar_y, gfx_w - 16, ui_pbar_h, 1);
+set_rgb(0.20, 0.24, 0.31, 1);
+gfx_rect(8, ui_pbar_y, gfx_w - 16, ui_pbar_h, 0);
+
+gfx_setfont(5);
+set_rgb(0.60, 0.66, 0.76, 1);
+gfx_x = 16; gfx_y = ui_pbar_y + 8;
+gfx_drawstr("PARTS:");
+
+ui_px_cur = 60;
+ui_p = 0;
+loop(NUM_PARTS,
+  btn_to_str(ui_p, #pt_lbl);
+  ui_p_act = (ui_p == active_part);
+  ui_p_pend = (ui_p == pending_part && ui_p != active_part);
+  ui_p_lrn = (ui_p == learn_part);
+  ui_p_has = part_has_content(ui_p);
+  ui_p_mb = part_bars(ui_p);
+  ui_p_lrn ? (
+    sprintf(#pt_txt, "%s ?", #pt_lbl);
+    draw_pill(ui_px_cur, ui_pbar_y + 3, 52, 22, #pt_txt, 0.62, 0.38, 0.10, 0.98, 0.68, 0.20, 1, 1, 1);
+  ) : ui_p_pend ? (
+    sprintf(#pt_txt, "->%s", #pt_lbl);
+    draw_pill(ui_px_cur, ui_pbar_y + 3, 52, 22, #pt_txt, 0.60 * ui_pulse, 0.40 * ui_pulse, 0.10, 0.98, 0.74, 0.18, 1, 1, 1);
+  ) : ui_p_act ? (
+    sprintf(#pt_txt, "%s %db", #pt_lbl, ui_p_mb);
+    draw_pill(ui_px_cur, ui_pbar_y + 3, 52, 22, #pt_txt, 0.14, 0.46, 0.66, 0.32, 0.82, 0.98, 1, 1, 1);
+  ) : ui_p_has ? (
+    sprintf(#pt_txt, "%s %db", #pt_lbl, ui_p_mb);
+    draw_pill(ui_px_cur, ui_pbar_y + 3, 52, 22, #pt_txt, 0.18, 0.26, 0.34, 0.34, 0.48, 0.62, 0.92, 0.96, 1);
+  ) : (
+    sprintf(#pt_txt, "%s %db", #pt_lbl, ui_p_mb);
+    draw_pill(ui_px_cur, ui_pbar_y + 3, 52, 22, #pt_txt, 0.13, 0.15, 0.19, 0.23, 0.26, 0.32, 0.56, 0.62, 0.70);
+  );
+  ui_p_has ? (
+    set_rgb(0.28, 0.90, 0.62, 0.95);
+    gfx_rect(ui_px_cur + 45, ui_pbar_y + 6, 4, 4, 1);
+  );
+  hit_rect(ui_px_cur, ui_pbar_y + 3, 52, 22) ? (
+    ui_click ? (
+      pending_ui_cmd = CMD_SWITCH_PART_BASE + ui_p;
+    ) : ui_rclick ? (
+      learn_part = (learn_part == ui_p) ? -1 : ui_p;
+      learn_track = -1;
+      ui_rclick_consumed = 1;
+    );
+  );
+  ui_px_cur += 56;
+  ui_p += 1;
+);
+
+// Part Master Bar Count stepper (1..32; right-click cycles 2/4/6/8/16 presets)
+ui_px_cur += 10;
+gfx_setfont(5);
+set_rgb(0.60, 0.66, 0.76, 1);
+gfx_x = ui_px_cur; gfx_y = ui_pbar_y + 8;
+gfx_drawstr("PART BARS:");
+ui_px_cur += 62;
+
+draw_pill(ui_px_cur, ui_pbar_y + 3, 20, 22, "-", 0.16, 0.19, 0.25, 0.30, 0.35, 0.42, 0.9, 0.95, 1);
+ui_click && hit_rect(ui_px_cur, ui_pbar_y + 3, 20, 22) ? pm_set(active_part, PM_BARS, max(1, ui_p_bars - 1));
+sprintf(#pb_lbl, "%d", ui_p_bars);
+draw_pill(ui_px_cur + 21, ui_pbar_y + 3, 34, 22, #pb_lbl, 0.14, 0.22, 0.30, 0.28, 0.44, 0.60, 0.96, 0.98, 1);
+hit_rect(ui_px_cur + 21, ui_pbar_y + 3, 34, 22) ? (
+  ui_rclick ? (
+    pm_set(active_part, PM_BARS, next_bar_preset(ui_p_bars));
+    ui_rclick_consumed = 1;
+  ) : ui_dbl_click ? (
+    pm_set(active_part, PM_BARS, 4);
+  );
+);
+draw_pill(ui_px_cur + 56, ui_pbar_y + 3, 20, 22, "+", 0.16, 0.19, 0.25, 0.30, 0.35, 0.42, 0.9, 0.95, 1);
+ui_click && hit_rect(ui_px_cur + 56, ui_pbar_y + 3, 20, 22) ? pm_set(active_part, PM_BARS, min(MAX_BARS, ui_p_bars + 1));
+ui_px_cur += 86;
+
+// Shared Audio Pool indicator / Memory Full warning
+ui_pool_pct = pool_frames > 0 ? floor((pool_used / pool_frames) * 100 + 0.5) : 0;
+pool_full_count > 0 ? (
+  draw_pill(ui_px_cur, ui_pbar_y + 3, 128, 22, "MEMORY FULL!", 0.82 * ui_pulse, 0.14, 0.16, 1.0, 0.32, 0.32, 1, 1, 1);
+  ui_click && hit_rect(ui_px_cur, ui_pbar_y + 3, 128, 22) ? pool_full_count = 0;
+) : (
+  sprintf(#pool_lbl, "Pool: %d%% (%.1f/%.0fm)", ui_pool_pct, pool_used / (max(1, srate) * 60.0), pool_frames / (max(1, srate) * 60.0));
+  draw_pill(ui_px_cur, ui_pbar_y + 3, 128, 22, #pool_lbl, 0.12, 0.14, 0.18, 0.24, 0.28, 0.35, 0.68, 0.75, 0.84);
+);
+
+// Right-aligned Scoped Clear Part & Clear All (Shift+click or 2-step confirm)
+ui_cl_x = gfx_w - 196;
+draw_pill(ui_cl_x, ui_pbar_y + 3, 86, 22, "CLEAR PART", 0.48, 0.17, 0.19, 0.72, 0.28, 0.30, 1, 0.90, 0.90);
+ui_click && hit_rect(ui_cl_x, ui_pbar_y + 3, 86, 22) ? pending_ui_cmd = CMD_CLEAR_PART;
+
+ui_clr_all_armed = (ui_clr_all_arm_t > 0 && (ui_now_t - ui_clr_all_arm_t) < 2.5);
+ui_clr_all_armed ? (
+  draw_pill(ui_cl_x + 92, ui_pbar_y + 3, 96, 22, "CONFIRM ALL?", 0.86 * ui_pulse, 0.16, 0.18, 1.0, 0.42, 0.28, 1, 1, 1);
+) : (
+  draw_pill(ui_cl_x + 92, ui_pbar_y + 3, 96, 22, "CLEAR ALL", 0.36, 0.14, 0.16, 0.62, 0.24, 0.26, 0.92, 0.80, 0.80);
+);
+ui_click && hit_rect(ui_cl_x + 92, ui_pbar_y + 3, 96, 22) ? (
+  (mouse_cap & 8) || ui_clr_all_armed ? (
+    pending_ui_cmd = CMD_CLEAR_ALL;
+    ui_clr_all_arm_t = 0;
+  ) : (
+    ui_clr_all_arm_t = ui_now_t;
+  );
+);
+
+// ============================================================================
+// TIMELINE RULER & COLUMN HEADERS
+// ============================================================================
+ui_panel_x = 8;
+ui_panel_w = 476;
+ui_lane_x = ui_panel_x + ui_panel_w + 6;
+ui_lane_w = max(240, (gfx_w - 8) - ui_lane_x);
+
+ui_ruler_y = 132;
+ui_ruler_h = 20;
+
+// Left Column Header
+set_rgb(0.10, 0.12, 0.15, 1);
+gfx_rect(ui_panel_x, ui_ruler_y, ui_panel_w, ui_ruler_h, 1);
+set_rgb(0.20, 0.23, 0.29, 1);
+gfx_rect(ui_panel_x, ui_ruler_y, ui_panel_w, ui_ruler_h, 0);
+gfx_setfont(5);
+set_rgb(0.55, 0.60, 0.70, 1);
+gfx_x = ui_panel_x + 8; gfx_y = ui_ruler_y + 4;
+gfx_drawstr("KEY  TRACK         MUTE   BARS (- N +)       TYPE  IN/GRID    VOLUME        CLR");
+
+// Right Timeline Ruler (mirrors selected track's effective bar count)
+set_rgb(0.09, 0.11, 0.14, 1);
+gfx_rect(ui_lane_x, ui_ruler_y, ui_lane_w, ui_ruler_h, 1);
+set_rgb(0.20, 0.23, 0.29, 1);
+gfx_rect(ui_lane_x, ui_ruler_y, ui_lane_w, ui_ruler_h, 0);
+
+ui_sel_bars = tr_eff_bars(selected_track);
+ui_sel_L = tr_get(selected_track, TR_LEN_SAMPLES) > 0 ? tr_get(selected_track, TR_LEN_SAMPLES) : min(max_track_frames, max(XFADE_SAMPLES * 4, ui_sel_bars * ui_bar_snap));
+gfx_setfont(6);
+ui_r_bar_px = ui_lane_w / max(1, ui_sel_bars);
+ui_b_idx = 0;
+loop(ui_sel_bars,
+  ui_bx_tick = ui_lane_x + floor((ui_b_idx / ui_sel_bars) * ui_lane_w);
+  set_rgb(0.32, 0.37, 0.46, 1);
+  gfx_line(ui_bx_tick, ui_ruler_y + 2, ui_bx_tick, ui_ruler_y + ui_ruler_h - 1);
+  (ui_r_bar_px >= 14 || (ui_b_idx % 2) == 0) ? (
+    sprintf(#rbar, "%d", ui_b_idx + 1);
+    set_rgb(0.65, 0.72, 0.82, 1);
+    gfx_x = ui_bx_tick + 3; gfx_y = ui_ruler_y + 4;
+    gfx_drawstr(#rbar);
+  );
+  ui_b_idx += 1;
+);
+ui_sel_L > 0 ? (
+  ui_r_ph_x = ui_lane_x + floor((pos_mod(ui_pos_snap, ui_sel_L) / ui_sel_L) * ui_lane_w);
+  set_rgb(0.30, 0.88, 1.0, 0.95);
+  gfx_triangle(ui_r_ph_x - 4, ui_ruler_y + 1, ui_r_ph_x + 4, ui_ruler_y + 1, ui_r_ph_x, ui_ruler_y + 9);
+  gfx_line(ui_r_ph_x, ui_ruler_y + 9, ui_r_ph_x, ui_ruler_y + ui_ruler_h - 1);
+);
+
+// ============================================================================
+// 12-TRACK MULTITRACK DAW VIEW
+// ============================================================================
+ui_tracks_top_y = ui_ruler_y + ui_ruler_h + 4;
+ui_row_gap = 3;
+ui_row_h = max(36, floor((gfx_h - ui_tracks_top_y - 8) / NUM_TRACKS) - ui_row_gap);
+
+ui_t = 0;
+loop(NUM_TRACKS,
+  ui_ry = ui_tracks_top_y + ui_t * (ui_row_h + ui_row_gap);
+  ui_is_sel = (ui_t == selected_track);
+  ui_is_learn = (ui_t == learn_track);
+  ui_is_on = tr_get(ui_t, TR_ON);
+  ui_has_audio = tr_get(ui_t, TR_HAS_AUDIO);
+  ui_st = tr_get(ui_t, TR_STATE);
+  ui_arm_act = tr_get(ui_t, TR_ARM_ACTION);
+  ui_tr_raw_bars = tr_get(ui_t, TR_BARS);
+  ui_bars = tr_eff_bars(ui_t);
+  ui_in_mode = tr_get(ui_t, TR_INPUT_MODE);
+  ui_vol = tr_get(ui_t, TR_VOL);
+  ui_btn_id = tr_get(ui_t, TR_BUTTON);
+  ui_tr_L = tr_get(ui_t, TR_LEN_SAMPLES);
+  ui_is_midi = tr_get(ui_t, TR_IS_MIDI);
+  ui_m_quant = tr_get(ui_t, TR_MIDI_QUANT);
+  ui_col_idx = tr_get(ui_t, TR_COLOR);
+  get_palette_rgb(ui_col_idx);
+  ui_is_armed = (ui_st == STATE_REC_ARMED || ui_st == STATE_OVERDUB_ARMED || ui_st == STATE_REPLACE_ARMED);
+
+  // --- LEFT TRACK CONTROL PANEL ---
+  ui_is_sel ? set_rgb(0.14, 0.17, 0.23, 1) : set_rgb(0.10, 0.11, 0.15, 1);
+  gfx_rect(ui_panel_x, ui_ry, ui_panel_w, ui_row_h, 1);
+
+  // Highlight border (Amber if Learn, Track Color if Selected)
+  ui_is_learn ? (
+    set_rgb(0.96, 0.68, 0.16, 1);
+    gfx_rect(ui_panel_x, ui_ry, ui_panel_w, ui_row_h, 0);
+    gfx_rect(ui_panel_x + 1, ui_ry + 1, ui_panel_w - 2, ui_row_h - 2, 0);
+  ) : ui_is_sel ? (
+    set_rgb(ui_pal_r, ui_pal_g, ui_pal_b, 1);
+    gfx_rect(ui_panel_x, ui_ry, ui_panel_w, ui_row_h, 0);
+    gfx_rect(ui_panel_x + 1, ui_ry + 1, ui_panel_w - 2, ui_row_h - 2, 0);
+  ) : (
+    set_rgb(0.20, 0.23, 0.28, 1);
+    gfx_rect(ui_panel_x, ui_ry, ui_panel_w, ui_row_h, 0);
+  );
+
+  ui_cx = ui_panel_x + 5;
+  ui_ctrl_h = min(24, ui_row_h - 8);
+  ui_cy = ui_ry + floor((ui_row_h - ui_ctrl_h) * 0.5);
+
+  // 0. Custom Color Swatch (click cycles curated palette)
+  set_rgb(ui_pal_r, ui_pal_g, ui_pal_b, 0.92);
+  gfx_rect(ui_cx, ui_cy, 7, ui_ctrl_h, 1);
+  ui_click && hit_rect(ui_cx - 2, ui_ry, 11, ui_row_h) ? (
+    tr_set(ui_t, TR_COLOR, (ui_col_idx + 1) % 8);
+  );
+  ui_cx += 11;
+
+  // 1. Interactive Letter Badge (A-L) -> Click toggles Learn mode
+  btn_to_str(ui_btn_id, #btn_lbl);
+  gfx_setfont(7);
+  ui_is_learn ? (
+    draw_pill(ui_cx, ui_cy, 24, ui_ctrl_h, "?", 0.92, 0.58, 0.12, 1, 0.82, 0.30, 0.05, 0.05, 0.05);
+  ) : ui_is_sel ? (
+    draw_pill(ui_cx, ui_cy, 24, ui_ctrl_h, #btn_lbl, ui_pal_r * 0.55, ui_pal_g * 0.55, ui_pal_b * 0.55, ui_pal_r, ui_pal_g, ui_pal_b, 1, 1, 1);
+  ) : (
+    draw_pill(ui_cx, ui_cy, 24, ui_ctrl_h, #btn_lbl, 0.18, 0.21, 0.27, 0.32, 0.36, 0.44, 0.88, 0.92, 0.96);
+  );
+  ui_click && hit_rect(ui_cx, ui_cy, 24, ui_ctrl_h) ? (
+    learn_track = (learn_track == ui_t) ? -1 : ui_t;
+    learn_track >= 0 ? learn_part = -1;
+  );
+  ui_cx += 28;
+
+  // 2. Editable Track Name + Mini Peak LED (double-click to rename, single-click selects track)
+  ui_edit_track == ui_t ? (
+    set_rgb(0.08, 0.10, 0.14, 1);
+    gfx_rect(ui_cx, ui_cy, 74, ui_ctrl_h, 1);
+    set_rgb(0.36, 0.88, 0.98, 1);
+    gfx_rect(ui_cx, ui_cy, 74, ui_ctrl_h, 0);
+    gfx_setfont(3);
+    set_rgb(1, 1, 1, 1);
+    gfx_x = ui_cx + 4; gfx_y = ui_cy + floor((ui_ctrl_h - 12) * 0.5);
+    sprintf(#edit_disp, "%s_", #ui_edit_buf);
+    gfx_drawstr(#edit_disp);
+    ui_click && !hit_rect(ui_cx, ui_cy, 74, ui_ctrl_h) ? commit_track_name_edit();
+  ) : (
+    strlen(100 + ui_t) > 0 ? strcpy(#tr_lbl, 100 + ui_t) : sprintf(#tr_lbl, "Track %02d", ui_t + 1);
+    gfx_setfont(7);
+    ui_is_sel ? set_rgb(ui_pal_r, ui_pal_g, ui_pal_b, 1) : set_rgb(0.84, 0.88, 0.94, 1);
+    gfx_x = ui_cx; gfx_y = ui_cy + floor((ui_ctrl_h - 14) * 0.5);
+    gfx_drawstr(#tr_lbl, 0, ui_cx + 67, ui_cy + ui_ctrl_h);
+    ui_pk_led = min(1.0, tr_get(ui_t, TR_PEAK_METER));
+    ui_pk_led > 0.01 ? (
+      ui_st == STATE_REC ? set_rgb(0.95, 0.25, 0.25, min(1.0, 0.3 + ui_pk_led)) :
+      ui_is_on ? set_rgb(ui_pal_r, ui_pal_g, ui_pal_b, min(1.0, 0.3 + ui_pk_led)) :
+                 set_rgb(0.50, 0.54, 0.60, 0.35);
+      gfx_rect(ui_cx + 68, ui_cy + floor(ui_ctrl_h * 0.5) - 3, 5, 6, 1);
+    );
+    hit_rect(ui_cx, ui_ry, 74, ui_row_h) ? (
+      ui_dbl_click ? (
+        ui_edit_track = ui_t;
+        strcpy(#ui_edit_buf, #tr_lbl);
+        learn_track = -1;
+      ) : ui_click ? (
+        selected_track = ui_t;
+      );
+    );
+  );
+  ui_cx += 78;
+
+  // 3. ON / OFF Mute Toggle
+  gfx_setfont(5);
+  ui_is_on ? (
+    draw_pill(ui_cx, ui_cy, 32, ui_ctrl_h, "ON", 0.15, 0.54, 0.34, 0.26, 0.78, 0.52, 1, 1, 1);
+  ) : (
+    draw_pill(ui_cx, ui_cy, 32, ui_ctrl_h, "OFF", 0.20, 0.21, 0.25, 0.30, 0.32, 0.37, 0.52, 0.55, 0.62);
+  );
+  ui_click && hit_rect(ui_cx, ui_cy, 32, ui_ctrl_h) ? tr_set(ui_t, TR_ON, 1 - ui_is_on);
+  ui_cx += 36;
+
+  // 4. Flexible Bar Count Stepper: [-] [Pt(N) / Nb] [+] (right-click cycles 2/4/6/8/16/Pt; dblclick resets to Pt)
+  gfx_setfont(6);
+  ui_can_edit_bars = (ui_st == STATE_EMPTY);
+  ui_can_edit_bars ? (
+    draw_pill(ui_cx, ui_cy, 20, ui_ctrl_h, "-", 0.16, 0.19, 0.25, 0.30, 0.35, 0.42, 0.9, 0.95, 1);
+  ) : (
+    draw_pill(ui_cx, ui_cy, 20, ui_ctrl_h, "-", 0.11, 0.12, 0.16, 0.18, 0.20, 0.24, 0.35, 0.38, 0.44);
+  );
+  ui_click && ui_can_edit_bars && hit_rect(ui_cx, ui_cy, 20, ui_ctrl_h) ? (
+    ui_tr_raw_bars == 0 ? tr_set(ui_t, TR_BARS, max(1, ui_p_bars - 1)) :
+    ui_tr_raw_bars == 1 ? tr_set(ui_t, TR_BARS, 0) :
+                          tr_set(ui_t, TR_BARS, ui_tr_raw_bars - 1);
+  );
+
+  ui_tr_raw_bars == 0 ? sprintf(#bopt_lbl, "Pt(%d)", ui_p_bars) : sprintf(#bopt_lbl, "%d b", ui_tr_raw_bars);
+  ui_tr_raw_bars == 0 ? (
+    draw_pill(ui_cx + 21, ui_cy, 51, ui_ctrl_h, #bopt_lbl, 0.13, 0.16, 0.21, 0.24, 0.30, 0.38, 0.72, 0.80, 0.90);
+  ) : ui_can_edit_bars ? (
+    draw_pill(ui_cx + 21, ui_cy, 51, ui_ctrl_h, #bopt_lbl, 0.18, 0.44, 0.62, 0.32, 0.70, 0.90, 1, 1, 1);
+  ) : (
+    draw_pill(ui_cx + 21, ui_cy, 51, ui_ctrl_h, #bopt_lbl, 0.20, 0.30, 0.40, 0.30, 0.46, 0.58, 0.85, 0.92, 0.98);
+  );
+  ui_can_edit_bars && hit_rect(ui_cx + 21, ui_cy, 51, ui_ctrl_h) ? (
+    ui_rclick ? (
+      ui_tr_raw_bars >= 16 ? tr_set(ui_t, TR_BARS, 0) : tr_set(ui_t, TR_BARS, next_bar_preset(ui_tr_raw_bars));
+      ui_rclick_consumed = 1;
+    ) : ui_dbl_click ? (
+      tr_set(ui_t, TR_BARS, 0);
+    );
+  );
+
+  ui_can_edit_bars ? (
+    draw_pill(ui_cx + 73, ui_cy, 20, ui_ctrl_h, "+", 0.16, 0.19, 0.25, 0.30, 0.35, 0.42, 0.9, 0.95, 1);
+  ) : (
+    draw_pill(ui_cx + 73, ui_cy, 20, ui_ctrl_h, "+", 0.11, 0.12, 0.16, 0.18, 0.20, 0.24, 0.35, 0.38, 0.44);
+  );
+  ui_click && ui_can_edit_bars && hit_rect(ui_cx + 73, ui_cy, 20, ui_ctrl_h) ? (
+    ui_tr_raw_bars == 0 ? tr_set(ui_t, TR_BARS, min(MAX_BARS, ui_p_bars + 1)) :
+                          tr_set(ui_t, TR_BARS, min(MAX_BARS, ui_tr_raw_bars + 1));
+  );
+  ui_cx += 99;
+
+  // 5a. Track Type Toggle: AUD vs MID (Right-click M10/M11 cycles Ch 10 vs Ch 11)
+  gfx_setfont(5);
+  ui_can_edit_type = track_empty_all_parts(ui_t);
+  ui_is_midi ? (
+    ui_in_mode == 0 ? strcpy(#mid_lbl, "M11") : strcpy(#mid_lbl, "M10");
+    draw_pill(ui_cx, ui_cy, 30, ui_ctrl_h, #mid_lbl, 0.52, 0.24, 0.58, 0.78, 0.40, 0.88, 1, 1, 1);
+    ui_rclick && hit_rect(ui_cx, ui_cy, 30, ui_ctrl_h) ? (
+      tr_set(ui_t, TR_INPUT_MODE, 1 - ui_in_mode);
+      ui_rclick_consumed = 1;
+    );
+  ) : (
+    ui_can_edit_type ? (
+      draw_pill(ui_cx, ui_cy, 30, ui_ctrl_h, "AUD", 0.16, 0.22, 0.30, 0.28, 0.36, 0.48, 0.78, 0.84, 0.92);
+    ) : (
+      draw_pill(ui_cx, ui_cy, 30, ui_ctrl_h, "AUD", 0.13, 0.16, 0.22, 0.22, 0.27, 0.35, 0.50, 0.56, 0.64);
+    );
+  );
+  ui_click && ui_can_edit_type && hit_rect(ui_cx, ui_cy, 30, ui_ctrl_h) ? (
+    tr_set(ui_t, TR_IS_MIDI, 1 - ui_is_midi);
+  );
+  ui_cx += 34;
+
+  // 5b. Audio Input Source (Bus 1/2 vs Dedicated) OR MIDI Quantize Grid (1/16, 1/8, 1/8T, Free)
+  ui_is_midi ? (
+    ui_m_quant == 0 ? strcpy(#mq_lbl, "1/16") :
+    ui_m_quant == 1 ? strcpy(#mq_lbl, "1/8") :
+    ui_m_quant == 2 ? strcpy(#mq_lbl, "1/8T") :
+                      strcpy(#mq_lbl, "Free");
+    draw_pill(ui_cx, ui_cy, 52, ui_ctrl_h, #mq_lbl, 0.36, 0.20, 0.46, 0.58, 0.34, 0.72, 0.96, 0.90, 1);
+    ui_click && hit_rect(ui_cx, ui_cy, 52, ui_ctrl_h) ? (
+      tr_set(ui_t, TR_MIDI_QUANT, (ui_m_quant + 1) % 4);
+    );
+  ) : (
+    ui_in_mode == 0 ? (
+      draw_pill(ui_cx, ui_cy, 52, ui_ctrl_h, "Bus 1/2", 0.16, 0.26, 0.36, 0.26, 0.42, 0.56, 0.88, 0.94, 1);
+    ) : (
+      sprintf(#ded_lbl, "In %d/%d", ui_t * 2 + 1, ui_t * 2 + 2);
+      draw_pill(ui_cx, ui_cy, 52, ui_ctrl_h, #ded_lbl, 0.30, 0.22, 0.40, 0.48, 0.36, 0.64, 0.94, 0.88, 1);
+    );
+    ui_click && hit_rect(ui_cx, ui_cy, 52, ui_ctrl_h) ? tr_set(ui_t, TR_INPUT_MODE, 1 - ui_in_mode);
+  );
+  ui_cx += 56;
+
+  // 6. Track Volume Fader (double-click resets to 100%)
+  gfx_setfont(6);
+  sprintf(#vol_lbl, "%d%%", floor(ui_vol * 100 + 0.5));
+  draw_slider_box(ui_cx, ui_cy, 72, ui_ctrl_h, ui_vol / 2.0, ui_is_on ? ui_pal_r : 0.40, ui_is_on ? ui_pal_g : 0.42, ui_is_on ? ui_pal_b : 0.48, #vol_lbl, 0.5);
+  hit_rect(ui_cx, ui_cy, 72, ui_ctrl_h) ? (
+    ui_dbl_click ? (
+      tr_set(ui_t, TR_VOL, 1.0);
+      ui_drag_id = 0;
+    ) : ui_click ? (
+      ui_drag_id = 200 + ui_t;
+    );
+  );
+  ui_drag_id == (200 + ui_t) ? (
+    tr_set(ui_t, TR_VOL, min(2.0, max(0.0, ((mouse_x - ui_cx) / 72) * 2.0)));
+  );
+  ui_cx += 76;
+
+  // 7. Clear Track Button (dispatched safely on audio thread)
+  gfx_setfont(5);
+  ui_has_audio || ui_st != STATE_EMPTY ? (
+    draw_pill(ui_cx, ui_cy, 34, ui_ctrl_h, "CLR", 0.48, 0.17, 0.19, 0.72, 0.28, 0.30, 1, 0.90, 0.90);
+  ) : (
+    draw_pill(ui_cx, ui_cy, 34, ui_ctrl_h, "CLR", 0.16, 0.18, 0.22, 0.25, 0.28, 0.34, 0.48, 0.52, 0.58);
+  );
+  ui_click && hit_rect(ui_cx, ui_cy, 34, ui_ctrl_h) ? pending_ui_cmd = CMD_CLEAR_TRACK_BASE + ui_t;
+
+  // --- RIGHT WAVEFORM / MIDI TIMELINE LANE ---
+  ui_is_sel ? set_rgb(0.07, 0.09, 0.13, 1) : set_rgb(0.055, 0.067, 0.09, 1);
+  gfx_rect(ui_lane_x, ui_ry, ui_lane_w, ui_row_h, 1);
+
+  // Beat & Bar vertical grid
+  ui_total_beats = ui_bars * ui_ts;
+  ui_beat_px = ui_lane_w / max(1, ui_total_beats);
+  ui_beat_px >= 5 ? (
+    ui_g_i = 1;
+    loop(ui_total_beats - 1,
+      ui_gx = ui_lane_x + floor((ui_g_i / ui_total_beats) * ui_lane_w);
+      (ui_g_i % ui_ts) == 0 ? (
+        set_rgb(0.28, 0.33, 0.42, 0.45);
+      ) : (
+        set_rgb(0.20, 0.24, 0.31, 0.22);
+      );
+      gfx_line(ui_gx, ui_ry + 1, ui_gx, ui_ry + ui_row_h - 2);
+      ui_g_i += 1;
+    );
+  ) : (
+    ui_g_i = 1;
+    loop(ui_bars - 1,
+      ui_gx = ui_lane_x + floor((ui_g_i / ui_bars) * ui_lane_w);
+      set_rgb(0.28, 0.33, 0.42, 0.45);
+      gfx_line(ui_gx, ui_ry + 1, ui_gx, ui_ry + ui_row_h - 2);
+      ui_g_i += 1;
+    );
+  );
+
+  // Clip block & waveform / MIDI hit rendering
+  (ui_has_audio || ui_st != STATE_EMPTY) ? (
+    ui_clip_x = ui_lane_x + 1;
+    ui_clip_y = ui_ry + 2;
+    ui_clip_w = ui_lane_w - 2;
+    ui_clip_h = ui_row_h - 4;
+    ui_mid_y = ui_clip_y + ui_clip_h * 0.5;
+    ui_half_amp_h = max(4, (ui_clip_h - 6) * 0.48);
+
+    // Distinct palettes: ARMED (pulsing amber, no active fill), REC (red), OVERDUB (violet), REPLACE (blue), PLAY (custom color)
+    ui_st == STATE_REC ? (
+      ui_cr = 0.92; ui_cg = 0.22; ui_cb = 0.24; ui_ca = 0.92;
+      ui_br = 0.96; ui_bg = 0.24; ui_bb = 0.26; ui_ba = 0.22;
+    ) : ui_st == STATE_OVERDUB ? (
+      ui_cr = 0.80; ui_cg = 0.30; ui_cb = 0.96; ui_ca = 0.94;
+      ui_br = 0.76; ui_bg = 0.24; ui_bb = 0.92; ui_ba = 0.22;
+    ) : ui_st == STATE_REPLACE ? (
+      ui_cr = 0.22; ui_cg = 0.62; ui_cb = 0.98; ui_ca = 0.94;
+      ui_br = 0.18; ui_bg = 0.54; ui_bb = 0.96; ui_ba = 0.22;
+    ) : ui_is_armed ? (
+      ui_cr = 0.96; ui_cg = 0.68; ui_cb = 0.14; ui_ca = 0.65;
+      ui_br = 0.96; ui_bg = 0.68; ui_bb = 0.14; ui_ba = 0.0; // No active capture fill for ARMED
+    ) : !ui_is_on ? (
+      ui_cr = 0.52; ui_cg = 0.55; ui_cb = 0.62; ui_ca = 0.25;
+      ui_br = 0.42; ui_bg = 0.45; ui_bb = 0.52; ui_ba = 0.14;
+    ) : (
+      ui_cr = ui_pal_r; ui_cg = ui_pal_g; ui_cb = ui_pal_b; ui_ca = 0.92;
+      ui_br = ui_pal_r * 0.8; ui_bg = ui_pal_g * 0.8; ui_bb = ui_pal_b * 0.8; ui_ba = 0.16;
+    );
+
+    // Clip background fill & border
+    ui_ba > 0 ? (
+      set_rgb(ui_br, ui_bg, ui_bb, !ui_is_on && ui_st == STATE_PLAY ? 0.14 : ui_ba);
+      gfx_rect(ui_clip_x, ui_clip_y, ui_clip_w, ui_clip_h, 1);
+    );
+    ui_is_armed ? (
+      set_rgb(0.98, 0.72, 0.16, ui_pulse);
+      gfx_rect(ui_clip_x, ui_clip_y, ui_clip_w, ui_clip_h, 0);
+      gfx_rect(ui_clip_x + 1, ui_clip_y + 1, ui_clip_w - 2, ui_clip_h - 2, 0);
+    ) : (
+      set_rgb(ui_cr, ui_cg, ui_cb, !ui_is_on && ui_st == STATE_PLAY ? 0.25 : 0.75);
+      gfx_rect(ui_clip_x, ui_clip_y, ui_clip_w, ui_clip_h, 0);
+    );
+
+    // Draw MIDI hits OR Audio Waveform
+    ui_st != STATE_REC_ARMED ? (
+      ui_is_midi ? (
+        ui_mcnt = tr_get(ui_t, TR_MIDI_COUNT);
+        ui_eff_mL = max(1, ui_tr_L);
+        ui_pm = tr_midi_ptr(ui_t);
+        ui_mi = 0;
+        loop(ui_mcnt,
+          ui_ms = ui_pm[0];
+          ui_md = ui_pm[1];
+          ui_mp = ui_pm[2];
+          ui_mv = ui_pm[3];
+          ui_mx = ui_clip_x + floor((ui_ms / ui_eff_mL) * ui_clip_w);
+          ui_mw = max(3, floor((ui_md / ui_eff_mL) * ui_clip_w));
+          ui_my_norm = 1.0 - ((ui_mp % 36) / 36.0);
+          ui_my = ui_clip_y + 3 + floor(ui_my_norm * (ui_clip_h - 10));
+          set_rgb(ui_cr, ui_cg, ui_cb, (!ui_is_on && ui_st == STATE_PLAY ? 0.25 : 0.45 + 0.55 * (ui_mv / 127.0)));
+          gfx_rect(ui_mx, ui_my, min(ui_mw, (ui_clip_x + ui_clip_w) - ui_mx), 4, 1);
+          ui_pm += 4;
+          ui_mi += 1;
+        );
+      ) : (
+        set_rgb(ui_cr, ui_cg, ui_cb, !ui_is_on && ui_st == STATE_PLAY ? 0.18 : 0.30);
+        gfx_line(ui_clip_x + 1, ui_mid_y, ui_clip_x + ui_clip_w - 2, ui_mid_y);
+        ui_p_peaks = tr_peaks_ptr(ui_t);
+        set_rgb(ui_cr, ui_cg, ui_cb, ui_ca);
+        ui_px = 1;
+        loop(ui_clip_w - 2,
+          ui_b0 = floor((ui_px * PEAK_BINS) / ui_clip_w);
+          ui_b1 = max(ui_b0, floor(((ui_px + 1) * PEAK_BINS) / ui_clip_w) - 1);
+          ui_b0 = max(0, min(PEAK_BINS - 1, ui_b0));
+          ui_b1 = max(ui_b0, min(PEAK_BINS - 1, ui_b1));
+          ui_bin_max = 0;
+          ui_bi = ui_b0;
+          loop(ui_b1 - ui_b0 + 1,
+            ui_p_val = max(ui_p_peaks[ui_bi * 2], ui_p_peaks[ui_bi * 2 + 1]);
+            ui_bin_max = max(ui_bin_max, ui_p_val);
+            ui_bi += 1;
+          );
+          ui_bin_max > 0.002 ? (
+            ui_bar_amp = max(1, min(ui_half_amp_h, ui_bin_max * ui_half_amp_h));
+            gfx_line(ui_clip_x + ui_px, ui_mid_y - ui_bar_amp, ui_clip_x + ui_px, ui_mid_y + ui_bar_amp);
+          );
+          ui_px += 1;
+        );
+      );
+    );
+  );
+
+  // Lane border
+  ui_is_sel ? set_rgb(ui_pal_r, ui_pal_g, ui_pal_b, 0.88) : set_rgb(0.18, 0.21, 0.27, 1);
+  gfx_rect(ui_lane_x, ui_ry, ui_lane_w, ui_row_h, 0);
+
+  // Click on lane selects track
+  ui_click && hit_rect(ui_lane_x, ui_ry, ui_lane_w, ui_row_h) ? selected_track = ui_t;
+
+  // Compact State Badge overlay (top-right corner of lane)
+  gfx_setfont(8);
+  ui_st != STATE_EMPTY || !ui_is_on ? (
+    ui_arm_act == ARM_STOP_REC ? strcpy(#lbadge, "REC -> STOP") :
+    ui_arm_act == ARM_STOP_OVERDUB ? strcpy(#lbadge, "OD -> STOP") :
+    ui_arm_act == ARM_STOP_REPLACE ? strcpy(#lbadge, "RPL -> STOP") :
+    ui_st == STATE_REC ? strcpy(#lbadge, "REC") :
+    ui_st == STATE_REC_ARMED ? strcpy(#lbadge, "ARMED REC") :
+    ui_st == STATE_OVERDUB ? strcpy(#lbadge, "OVERDUB") :
+    ui_st == STATE_OVERDUB_ARMED ? strcpy(#lbadge, "ARMED OD") :
+    ui_st == STATE_REPLACE ? strcpy(#lbadge, "REPLACE") :
+    ui_st == STATE_REPLACE_ARMED ? strcpy(#lbadge, "ARMED RPL") :
+    !ui_is_on ? strcpy(#lbadge, "MUTED") :
+    strcpy(#lbadge, "PLAY");
+
+    gfx_measurestr(#lbadge, ui_btw, ui_bth);
+    ui_bw = ui_btw + 10;
+    ui_bx_tag = ui_lane_x + ui_lane_w - ui_bw - 4;
+    ui_by_tag = ui_ry + 3;
+    ui_st == STATE_REC ? set_rgb(0.82, 0.16, 0.18, 0.92) :
+    ui_is_armed ? set_rgb(0.88, 0.54, 0.10, ui_pulse) :
+    ui_st == STATE_OVERDUB ? set_rgb(0.64, 0.20, 0.82, 0.92) :
+    ui_st == STATE_REPLACE ? set_rgb(0.16, 0.48, 0.88, 0.92) :
+    !ui_is_on ? set_rgb(0.24, 0.26, 0.32, 0.75) :
+    set_rgb(ui_pal_r * 0.45, ui_pal_g * 0.45, ui_pal_b * 0.45, 0.88);
+    gfx_rect(ui_bx_tag, ui_by_tag, ui_bw, 14, 1);
+    set_rgb(1, 1, 1, !ui_is_on && ui_st == STATE_PLAY ? 0.65 : 0.96);
+    gfx_x = ui_bx_tag + 5; gfx_y = ui_by_tag + 1;
+    gfx_drawstr(#lbadge);
+  );
+
+  // Real-time Playhead across the lane (advances even when track is OFF/muted)
+  ui_eff_L = ui_tr_L > 0 ? ui_tr_L : min(max_track_frames, max(XFADE_SAMPLES * 4, ui_bars * ui_bar_snap));
+  ui_eff_L > 0 ? (
+    ui_ph_norm = pos_mod(ui_pos_snap, ui_eff_L) / ui_eff_L;
+    ui_ph_x = ui_lane_x + floor(ui_ph_norm * ui_lane_w);
+    ui_st == STATE_REC ? (
+      set_rgb(1.0, 0.32, 0.32, 0.35);
+      gfx_line(ui_ph_x - 1, ui_ry + 1, ui_ph_x - 1, ui_ry + ui_row_h - 2);
+      set_rgb(1.0, 0.45, 0.45, 1.0);
+    ) : ui_st == STATE_OVERDUB ? (
+      set_rgb(0.82, 0.36, 1.0, 0.35);
+      gfx_line(ui_ph_x - 1, ui_ry + 1, ui_ph_x - 1, ui_ry + ui_row_h - 2);
+      set_rgb(0.88, 0.48, 1.0, 1.0);
+    ) : ui_st == STATE_REPLACE ? (
+      set_rgb(0.32, 0.72, 1.0, 0.35);
+      gfx_line(ui_ph_x - 1, ui_ry + 1, ui_ph_x - 1, ui_ry + ui_row_h - 2);
+      set_rgb(0.45, 0.80, 1.0, 1.0);
+    ) : (
+      set_rgb(0.35, 0.92, 1.0, ui_has_audio ? 0.30 : 0.16);
+      gfx_line(ui_ph_x - 1, ui_ry + 1, ui_ph_x - 1, ui_ry + ui_row_h - 2);
+      set_rgb(0.68, 0.96, 1.0, ui_has_audio ? 0.98 : 0.55);
+    );
+    gfx_line(ui_ph_x, ui_ry + 1, ui_ph_x, ui_ry + ui_row_h - 2);
+  );
+
+  ui_t += 1;
+);
+
+ui_rclick && !ui_rclick_consumed ? (
+  learn_track = -1;
+  learn_part = -1;
+);
+
+// Atomic blit of offscreen buffer 0 -> main window (-1)
+gfx_dest = -1;
+gfx_x = 0; gfx_y = 0;
+gfx_mode = 0;
+gfx_a = 1.0;
+gfx_blit(0, 1.0, 0.0);
+
+ui_prev_mouse_cap = mouse_cap;
